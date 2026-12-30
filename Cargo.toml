@@ -1,0 +1,41 @@
+[package]
+name = "cargo-wtcache"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wtforge/cargo-wtcache"
+homepage = "https://github.com/wtforge/cargo-wtcache"
+documentation = "https://docs.rs/cargo-wtcache"
+description = "Multi-session Rust worktree build cache coordinator: workspace-hack guard, slim agent-test profile, read-only hardlink CAS, TTL reaper, crate singleflight, and dynamic rustc token pool."
+keywords = ["cargo", "cache", "worktree", "monorepo", "concurrency"]
+categories = ["development-tools::cargo-plugins", "development-tools::build-utils"]
+readme = "README.md"
+include = [
+    "Cargo.toml",
+    "src/**",
+    "tests/**",
+    "README.md",
+    "README.zh-CN.md",
+    "llms.txt",
+    "BENCHMARKS.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+]
+
+[lib]
+name = "cargo_wtcache"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-wtcache"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.agent-test]
+inherits = "test"
+opt-level = 0
+debug = 0
+incremental = false
+codegen-units = 256

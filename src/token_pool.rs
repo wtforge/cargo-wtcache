@@ -1,0 +1,352 @@
+//! Global dynamic `rustc` concurrency token pool shared across OS processes.
+//!
+//! Bounds total concurrent compiler invocations (`sum` across all AI sessions)
+//! using file-backed RAII slot permits sized dynamically from CPU count and
+//! memory budget, with lease expiry recovery to prevent orphaned slot leaks.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Inputs controlling dynamic token-pool sizing.
+#[derive(Debug, Clone)]
+pub struct PoolBudgetConfig {
+    pub available_cpus: usize,
+    pub total_memory_mib: Option<u64>,
+    pub per_rustc_mem_mib: u64,
+    pub min_tokens: usize,
+    pub max_tokens: Option<usize>,
+    pub lease_secs: u64,
+}
+
+impl Default for PoolBudgetConfig {
+    fn default() -> Self {
+        let cpus = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2);
+        Self {
+            available_cpus: cpus,
+            total_memory_mib: None,
+            per_rustc_mem_mib: 1024,
+            min_tokens: 1,
+            max_tokens: None,
+            lease_secs: 300,
+        }
+    }
+}
+
+/// Computes the effective dynamic `rustc` token budget from CPU and memory limits.
+pub fn compute_dynamic_budget(cfg: &PoolBudgetConfig) -> usize {
+    let cpu_cap = cfg.available_cpus.max(1);
+    let mem_cap = match cfg.total_memory_mib {
+        Some(mem_mib) if cfg.per_rustc_mem_mib > 0 => {
+            (mem_mib / cfg.per_rustc_mem_mib).max(1) as usize
+        }
+        _ => cpu_cap,
+    };
+    let mut budget = cpu_cap.min(mem_cap);
+    if let Some(max_cap) = cfg.max_tokens {
+        budget = budget.min(max_cap.max(1));
+    }
+    budget.max(cfg.min_tokens.max(1))
+}
+
+/// Read-only point-in-time snapshot of a global token pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolSnapshot {
+    pub budget: usize,
+    pub active_slots: usize,
+    pub expired_slots: usize,
+    pub free_slots: usize,
+}
+
+impl PoolSnapshot {
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"budget\":{},\"active_slots\":{},\"expired_slots\":{},\"free_slots\":{}}}",
+            self.budget, self.active_slots, self.expired_slots, self.free_slots
+        )
+    }
+}
+
+/// RAII permit owning one global concurrency slot until dropped.
+pub struct TokenPermit {
+    slot_path: PathBuf,
+    slot_index: usize,
+    owner_token: String,
+    lease_secs: u64,
+    released: bool,
+}
+
+impl TokenPermit {
+    pub fn slot_index(&self) -> usize {
+        self.slot_index
+    }
+
+    /// Renews the slot lease timestamp for long compilation units.
+    pub fn heartbeat(&self) -> io::Result<()> {
+        let now = unix_now_secs();
+        let body = format!(
+            "owner={}\npid={}\nexpires_unix={}\n",
+            self.owner_token,
+            std::process::id(),
+            now.saturating_add(self.lease_secs)
+        );
+        fs::write(&self.slot_path, body)
+    }
+
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(text) = fs::read_to_string(&self.slot_path) {
+            if text.contains(&self.owner_token) {
+                let _ = fs::remove_file(&self.slot_path);
+            }
+        }
+    }
+}
+
+impl Drop for TokenPermit {
+    fn drop(&mut self) {
+        self.release_now();
+    }
+}
+
+/// File-backed global dynamic token pool.
+#[derive(Debug, Clone)]
+pub struct TokenPool {
+    pool_dir: PathBuf,
+    budget: usize,
+    lease_secs: u64,
+}
+
+impl TokenPool {
+    pub fn open(state_dir: &Path, cfg: &PoolBudgetConfig) -> io::Result<Self> {
+        let pool_dir = state_dir.join("pool");
+        fs::create_dir_all(&pool_dir)?;
+        Ok(Self {
+            pool_dir,
+            budget: compute_dynamic_budget(cfg),
+            lease_secs: cfg.lease_secs,
+        })
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub fn slot_path(&self, index: usize) -> PathBuf {
+        self.pool_dir.join(format!("slot-{index}.lock"))
+    }
+
+    /// Attempts to acquire one free slot (reclaiming expired leases safely).
+    pub fn try_acquire(&self) -> io::Result<Option<TokenPermit>> {
+        let now = unix_now_secs();
+        for idx in 0..self.budget {
+            let path = self.slot_path(idx);
+            let owner = format!("{}-{}-{idx}", std::process::id(), unix_now_ms());
+            if let Some(permit) = self.try_claim_slot(&path, idx, &owner, now)? {
+                return Ok(Some(permit));
+            }
+            if is_slot_expired(&path, now) {
+                let _ = fs::remove_file(&path);
+                if let Some(permit) = self.try_claim_slot(&path, idx, &owner, now)? {
+                    return Ok(Some(permit));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Waits up to `timeout` for a concurrency permit.
+    pub fn acquire_blocking(&self, timeout: Duration, poll: Duration) -> io::Result<TokenPermit> {
+        let start = Instant::now();
+        loop {
+            if let Some(permit) = self.try_acquire()? {
+                return Ok(permit);
+            }
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for global rustc token pool slot",
+                ));
+            }
+            thread::sleep(poll);
+        }
+    }
+
+    /// Reports active, expired, and free slots within the current dynamic budget.
+    pub fn snapshot(&self) -> io::Result<PoolSnapshot> {
+        let now = unix_now_secs();
+        let mut active_slots = 0usize;
+        let mut expired_slots = 0usize;
+        for idx in 0..self.budget {
+            let path = self.slot_path(idx);
+            if !path.is_file() {
+                continue;
+            }
+            if is_slot_expired(&path, now) {
+                expired_slots += 1;
+            } else {
+                active_slots += 1;
+            }
+        }
+        let free_slots = self
+            .budget
+            .saturating_sub(active_slots)
+            .saturating_sub(expired_slots);
+        Ok(PoolSnapshot {
+            budget: self.budget,
+            active_slots,
+            expired_slots,
+            free_slots,
+        })
+    }
+
+    fn try_claim_slot(
+        &self,
+        path: &Path,
+        idx: usize,
+        owner: &str,
+        now_unix: u64,
+    ) -> io::Result<Option<TokenPermit>> {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut f) => {
+                let body = format!(
+                    "owner={owner}\npid={}\nexpires_unix={}\n",
+                    std::process::id(),
+                    now_unix.saturating_add(self.lease_secs)
+                );
+                f.write_all(body.as_bytes())?;
+                f.sync_all()?;
+                Ok(Some(TokenPermit {
+                    slot_path: path.to_path_buf(),
+                    slot_index: idx,
+                    owner_token: owner.to_string(),
+                    lease_secs: self.lease_secs,
+                    released: false,
+                }))
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn is_slot_expired(path: &Path, now_unix: u64) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("expires_unix=") {
+            if let Ok(exp) = val.trim().parse::<u64>() {
+                return now_unix >= exp;
+            }
+        }
+    }
+    false
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn unix_now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_budget_respects_cpu_memory_and_caps() {
+        assert_eq!(
+            compute_dynamic_budget(&PoolBudgetConfig {
+                available_cpus: 16,
+                total_memory_mib: Some(6144),
+                per_rustc_mem_mib: 1024,
+                min_tokens: 1,
+                max_tokens: None,
+                lease_secs: 60,
+            }),
+            6
+        );
+        assert_eq!(
+            compute_dynamic_budget(&PoolBudgetConfig {
+                available_cpus: 16,
+                total_memory_mib: Some(65536),
+                per_rustc_mem_mib: 1024,
+                min_tokens: 1,
+                max_tokens: Some(4),
+                lease_secs: 60,
+            }),
+            4
+        );
+        assert_eq!(
+            compute_dynamic_budget(&PoolBudgetConfig {
+                available_cpus: 1,
+                total_memory_mib: Some(256),
+                per_rustc_mem_mib: 1024,
+                min_tokens: 1,
+                max_tokens: None,
+                lease_secs: 60,
+            }),
+            1
+        );
+    }
+
+    #[test]
+    fn token_pool_enforces_ceiling_and_reclaims_expired_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "cwc-pool-test-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let pool = TokenPool::open(
+            &dir,
+            &PoolBudgetConfig {
+                available_cpus: 2,
+                total_memory_mib: None,
+                per_rustc_mem_mib: 1024,
+                min_tokens: 1,
+                max_tokens: Some(2),
+                lease_secs: 60,
+            },
+        )
+        .unwrap();
+
+        let p0 = pool.try_acquire().unwrap().expect("slot 0");
+        let p1 = pool.try_acquire().unwrap().expect("slot 1");
+        assert!(pool.try_acquire().unwrap().is_none());
+        let snap = pool.snapshot().unwrap();
+        assert_eq!(snap.active_slots, 2);
+        assert_eq!(snap.free_slots, 0);
+
+        drop(p0);
+        assert_eq!(pool.snapshot().unwrap().free_slots, 1);
+        let _p0_again = pool.try_acquire().unwrap().expect("reclaimed slot 0");
+        drop(p1);
+        fs::write(
+            pool.slot_path(1),
+            "owner=stale\npid=999999\nexpires_unix=1\n",
+        )
+        .unwrap();
+        let p_expired = pool.try_acquire().unwrap().expect("expired slot reclaimed");
+        assert_eq!(p_expired.slot_index(), 1);
+        p_expired.heartbeat().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

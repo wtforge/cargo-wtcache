@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: ${{ matrix.os }} / stable
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests with slim agent-test profile
+        run: cargo test --profile agent-test
+
+      - name: Run clean-room leak check
+        run: cargo run -- leak-check --root .
+
+      - name: Run workspace profile self-audit
+        run: cargo run -- audit-profile --workspace .
+
+      - name: Verify crate package contents
+        run: cargo package --list --allow-dirty
+
+  msrv:
+    name: ubuntu-latest / MSRV 1.75.0
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.75.0 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75.0"
+
+      - name: Run tests with MSRV 1.75.0
+        run: cargo test --profile agent-test

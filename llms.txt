@@ -1,0 +1,54 @@
+# cargo-wtcache
+
+> Zero-dependency, clean-room Rust CLI and library coordinating parallel multi-session builds across git worktrees without `.cargo-lock` stalls or `N×` target directory bloat.
+
+- Toolkit: `wtforge`
+- Repository: https://github.com/wtforge/cargo-wtcache (private incubation pending final Clean-Room review)
+- Origin: Open-source multi-session Rust build cache coordinator extracted from Yilong Studio (by Elon Qian)
+- Crate: `cargo-wtcache` `0.1.0`
+- License: `MIT OR Apache-2.0`
+- Edition: `2021`, MSRV: `1.75`, Dependencies: none (pure Rust `std`)
+
+## Core Documentation
+
+- [README.md](./README.md): Pure English overview, six core mechanisms, architecture diagram, CLI quickstart, comparison table, and FAQ.
+- [README.zh-CN.md](./README.zh-CN.md): Standalone Simplified Chinese README.
+- [BENCHMARKS.md](./BENCHMARKS.md): Reproducible benchmark methodology, measured self-host baseline, and analytical multi-worktree scaling disclosure.
+- [CI Workflow](./.github/workflows/ci.yml): Cross-platform matrix checks (`fmt`, `clippy -D warnings`, `test --profile agent-test`, `leak-check`, `audit-profile`, `package --list`) and MSRV `1.75.0` tests.
+- [MIT License](./LICENSE-MIT) | [Apache-2.0 License](./LICENSE-APACHE)
+
+## Six Core Mechanisms
+
+1. `workspace-hack` / `hakari` unification audit (`src/profile_guard.rs`)
+2. `[profile.agent-test]` slim profile & optional `lld-link`/`rust-lld` generator (`src/profile_guard.rs`)
+3. Read-only SHA-256 content-addressed storage with NTFS/POSIX hard-link materialization behind the extensible `CasBackend` trait (`get`, `put`, `has_batch`, `bloom_hint`, `etag_sync`) for future L2 LAN/S3/HTTP backends (`src/hardlink_cas.rs`)
+4. Short-TTL session and unreferenced CAS blob reaper respecting live PID locks (`src/ttl_reaper.rs`)
+5. Cross-thread / cross-process crate-level Singleflight deduplication with stale-leader takeover (`src/singleflight.rs`)
+6. Global dynamic `rustc` concurrency token pool sized from CPU count and available memory (`src/token_pool.rs`)
+
+## Public CLI Subcommands
+
+- `cargo-wtcache audit-profile [--workspace <DIR>] [--json]`
+- `cargo-wtcache init-profile [--debug-mode none|line-tables-only] [--linker lld|default] [--write-to <DIR>]`
+- `cargo-wtcache cas put --cas-dir <DIR> --key <KEY> --file <PATH> [--crate <NAME>] [--profile <PROF>] [--target <TRIPLE>] [--json]`
+- `cargo-wtcache cas get --cas-dir <DIR> --key <KEY> --out <PATH> [--json]`
+- `cargo-wtcache cas stat --cas-dir <DIR> [--json]`
+- `cargo-wtcache reap --cas-dir <DIR> [--sessions-dir <DIR>] [--cas-ttl-secs <N>] [--session-ttl-secs <N>] [--dry-run] [--json]`
+- `cargo-wtcache flight run --state-dir <DIR> --key <KEY> [--timeout-ms <N>] -- <CMD> [ARGS...]`
+- `cargo-wtcache pool status --state-dir <DIR> [--cpus <N>] [--mem-mib <N>] [--json]`
+- `cargo-wtcache wrap -- <RUSTC> [ARGS...]`
+- `cargo-wtcache leak-check [--root <DIR>] [--forbid <PATTERN>...] [--json]`
+
+## Companion Ecosystem
+
+- `wtforge/win-ops-native`: Zero-popup Windows native operations primitives.
+- `wtforge/worktree-pool`: Warm Git worktree slot pool and PID-reuse-safe reaper.
+- `wtforge/agent-swarm`: Single-machine SQLite coordinator, no-self-review gates, and local merge train.
+- `wtforge/swarm-ui`: Embeddable 2D real-time swimlane UI shell.
+
+## Key Guarantees & Scope Limits
+
+- Pure Rust `std`: offline, reproducible, zero supply-chain risk, no private registry dependency.
+- Same-volume hard links avoid duplicating bytes across parallel worktrees; cross-volume links fall back cleanly to atomic copy and report `CopyFallback`.
+- `leak-check` detects private IPv4/CGNAT literals, hardcoded Windows user paths, private key headers, and common token prefixes.
+- V1 `wrap` focuses on explicit artifact fingerprinting and transparent passthrough rather than claiming full `sccache` flag parity.
