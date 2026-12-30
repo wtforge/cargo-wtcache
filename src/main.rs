@@ -1,5 +1,6 @@
 //! CLI entrypoint for `cargo-wtcache` (usable standalone or via `cargo wtcache`).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -12,6 +13,10 @@ use cargo_wtcache::profile_guard::{
 };
 use cargo_wtcache::singleflight::{
     FlightConfig, FlightKey, FlightOutcome, SingleflightCoordinator,
+};
+use cargo_wtcache::token_pool::wrap::{
+    is_non_cacheable_rustc_query, manifest_key_for, parse_wrap_output_spec, restore_wrap_outputs,
+    snapshot_dir_files, store_wrap_outputs, WrapMode, WrapTelemetry,
 };
 use cargo_wtcache::token_pool::{PoolBudgetConfig, TokenPool};
 use cargo_wtcache::ttl_reaper::{reap_cas_and_sessions, ReapPolicy};
@@ -57,10 +62,10 @@ fn print_help() {
            cargo-wtcache cas put [--cas-dir <DIR>] --key <KEY> --file <PATH> [--crate <N>] [--profile <P>] [--target <T>] [--json]\n\
            cargo-wtcache cas get [--cas-dir <DIR>] --key <KEY> --out <PATH> [--json]\n\
            cargo-wtcache cas stat [--cas-dir <DIR>] [--json]\n\
-           cargo-wtcache reap [--cas-dir <DIR>] [--sessions-dir <DIR>] [--cas-ttl-secs <N>] [--session-ttl-secs <N>] [--grace-secs <N>] [--dry-run] [--json]\n\
+           cargo-wtcache reap [--cas-dir <DIR>] [--sessions-dir <DIR>] [--cas-ttl-secs <N>] [--session-ttl-secs <N>] [--grace-secs <N>] [--dry-run|--apply] [--json]\n\
            cargo-wtcache flight run [--state-dir <DIR>] --key <KEY> [--timeout-ms <N>] -- <CMD> [ARGS...]\n\
-           cargo-wtcache pool status [--state-dir <DIR>] [--cpus <N>] [--mem-mib <N>] [--json]\n\
-           cargo-wtcache wrap [--state-dir <DIR>] -- <RUSTC> [ARGS...]\n\
+           cargo-wtcache pool status [--state-dir <DIR>] [--cpus <N>] [--mem-mib <N>] [--max-tokens <N>] [--json]\n\
+           cargo-wtcache wrap [--state-dir <DIR>] [--cas-dir <DIR>] [--mode off|shadow|enforce] [--print-key] [--telemetry] [--json] -- <RUSTC> [ARGS...]\n\
            cargo-wtcache leak-check [--root <DIR>] [--forbid <PATTERN>...] [--json]\n\
            cargo-wtcache --version | --help",
         env!("CARGO_PKG_VERSION")
@@ -326,6 +331,11 @@ fn cmd_reap(args: &[String]) -> ExitCode {
                 i += 1;
                 Ok(())
             }
+            "--apply" => {
+                policy.dry_run = false;
+                i += 1;
+                Ok(())
+            }
             "--json" => {
                 json = true;
                 i += 1;
@@ -348,8 +358,8 @@ fn cmd_reap(args: &[String]) -> ExitCode {
         }
         Ok(rep) => {
             println!(
-                "reap(dry_run={}): sessions={} entries={} objects={} reclaimed={}B skipped_active={}",
-                rep.dry_run, rep.sessions_removed, rep.entries_removed, rep.objects_removed, rep.bytes_reclaimed, rep.skipped_active
+                "reap(dry_run={}): sessions={} entries={} objects={} reclaimed={}B skipped_active={} unverified_locks={} stale_locks={}",
+                rep.dry_run, rep.sessions_removed, rep.entries_removed, rep.objects_removed, rep.bytes_reclaimed, rep.skipped_active, rep.skipped_unverified_locks, rep.reclaimed_stale_locks
             );
             ExitCode::SUCCESS
         }
@@ -390,7 +400,7 @@ fn cmd_flight(args: &[String]) -> ExitCode {
     if cmd_args.is_empty() {
         return usage_err("flight run requires '-- <CMD> [ARGS...]'");
     }
-    let pool = match TokenPool::open(&dir, &PoolBudgetConfig::default()) {
+    let pool = match TokenPool::open(&dir, &PoolBudgetConfig::from_env()) {
         Ok(p) => p,
         Err(e) => return fail(format!("token pool error: {e}")),
     };
@@ -432,7 +442,7 @@ fn cmd_pool(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) != Some("status") {
         return usage_err("expected 'pool status'");
     }
-    let (mut state_dir, mut cfg, mut json, mut i) = (None, PoolBudgetConfig::default(), false, 1);
+    let (mut state_dir, mut cfg, mut json, mut i) = (None, PoolBudgetConfig::from_env(), false, 1);
     while i < args.len() {
         let res = match args[i].as_str() {
             "--state-dir" => {
@@ -442,6 +452,8 @@ fn cmd_pool(args: &[String]) -> ExitCode {
             "--mem-mib" => {
                 next_u64(args, &mut i, "--mem-mib").map(|v| cfg.total_memory_mib = Some(v))
             }
+            "--max-tokens" => next_u64(args, &mut i, "--max-tokens")
+                .map(|v| cfg.max_tokens = Some(v.max(1) as usize)),
             "--json" => {
                 json = true;
                 i += 1;
@@ -474,59 +486,38 @@ fn cmd_pool(args: &[String]) -> ExitCode {
 }
 
 fn extract_wrap_flight_key(rustc_args: &[String]) -> Option<FlightKey> {
-    let mut crate_name: Option<&str> = None;
-    let mut target_triple = "host";
-    let mut features = Vec::new();
-    let mut i = 0;
-    while i < rustc_args.len() {
-        match rustc_args[i].as_str() {
-            "--crate-name" => {
-                if let Some(v) = rustc_args.get(i + 1) {
-                    crate_name = Some(v.as_str());
-                    i += 2;
-                    continue;
-                }
-            }
-            "--target" => {
-                if let Some(v) = rustc_args.get(i + 1) {
-                    target_triple = v.as_str();
-                    i += 2;
-                    continue;
-                }
-            }
-            "--cfg" => {
-                if let Some(v) = rustc_args.get(i + 1) {
-                    if let Some(feat) = v
-                        .strip_prefix("feature=\"")
-                        .and_then(|s| s.strip_suffix('"'))
-                    {
-                        features.push(feat.to_string());
-                    }
-                    i += 2;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let name = crate_name?;
     let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let rustc_ver = env::var("RUSTC_VERSION").unwrap_or_else(|_| "rustc".to_string());
     let profile = env::var("PROFILE").unwrap_or_else(|_| "agent-test".to_string());
-    Some(FlightKey::from_components(
-        name,
-        &pkg_ver,
-        &rustc_ver,
-        target_triple,
-        &profile,
-        &features,
-        "",
-    ))
+    FlightKey::from_rustc_args(rustc_args, &pkg_ver, &rustc_ver, &profile)
+}
+
+fn spawn_rustc_code(cmd_args: &[String]) -> std::io::Result<i32> {
+    let status = Command::new(&cmd_args[0]).args(&cmd_args[1..]).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn exit_from_code(code: i32) -> ExitCode {
+    u8::try_from(code)
+        .map(ExitCode::from)
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn run_wrap_compile_once(
+    pool: &TokenPool,
+    cmd_args: &[String],
+    tel: &mut WrapTelemetry,
+) -> std::io::Result<i32> {
+    let wait_start = std::time::Instant::now();
+    let _permit = pool.acquire_blocking(Duration::from_secs(120), Duration::from_millis(25))?;
+    tel.pool_wait_ms = wait_start.elapsed().as_millis() as u64;
+    spawn_rustc_code(cmd_args)
 }
 
 fn cmd_wrap(args: &[String]) -> ExitCode {
-    let (mut state_dir, mut print_key, mut cmd_args, mut i) = (None, false, Vec::new(), 0);
+    let (mut state_dir, mut cas_dir, mut mode) = (None, None, None);
+    let (mut print_key, mut json, mut telemetry) = (false, false, false);
+    let (mut cmd_args, mut i) = (Vec::new(), 0);
     while i < args.len() {
         if args[i] == "--" {
             cmd_args = args[i + 1..].to_vec();
@@ -537,8 +528,27 @@ fn cmd_wrap(args: &[String]) -> ExitCode {
                 Ok(v) => state_dir = Some(PathBuf::from(v)),
                 Err(c) => return c,
             },
+            "--cas-dir" => match next_val(args, &mut i, "--cas-dir") {
+                Ok(v) => cas_dir = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--mode" => match next_val(args, &mut i, "--mode") {
+                Ok(v) => match WrapMode::parse(v) {
+                    Some(m) => mode = Some(m),
+                    None => return usage_err("--mode expects 'off', 'shadow', or 'enforce'"),
+                },
+                Err(c) => return c,
+            },
             "--print-key" => {
                 print_key = true;
+                i += 1;
+            }
+            "--telemetry" => {
+                telemetry = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
                 i += 1;
             }
             f => return usage_err(&format!("unknown flag '{f}'")),
@@ -547,32 +557,161 @@ fn cmd_wrap(args: &[String]) -> ExitCode {
     if cmd_args.is_empty() {
         return usage_err("wrap requires '-- <RUSTC> [ARGS...]'");
     }
-    if let Some(fkey) = extract_wrap_flight_key(&cmd_args[1..]) {
-        if print_key {
-            println!("flight_key={}", fkey.digest);
+    if !telemetry && env::var("CARGO_WTCACHE_TELEMETRY").ok().as_deref() == Some("1") {
+        telemetry = true;
+    }
+    let state_dir = state_dir.or_else(|| {
+        env::var("CARGO_WTCACHE_STATE_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let cas_dir = cas_dir.or_else(|| {
+        env::var("CARGO_WTCACHE_CAS_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+    let eff_mode = mode
+        .or_else(|| {
+            env::var("CARGO_WTCACHE_MODE")
+                .ok()
+                .and_then(|v| WrapMode::parse(&v))
+        })
+        .unwrap_or(WrapMode::Enforce);
+
+    let fkey = extract_wrap_flight_key(&cmd_args[1..]);
+    if print_key {
+        if let Some(ref k) = fkey {
+            if json {
+                println!("{{\"flight_key\":\"{}\"}}", k.digest);
+            } else {
+                println!("flight_key={}", k.digest);
+            }
             return ExitCode::SUCCESS;
         }
+        return usage_err("wrap --print-key requires --crate-name in rustc args");
     }
+
+    if eff_mode == WrapMode::Off || is_non_cacheable_rustc_query(&cmd_args[1..]) {
+        return match spawn_rustc_code(&cmd_args) {
+            Ok(code) => exit_from_code(code),
+            Err(e) => fail(format!("failed to spawn '{}': {e}", cmd_args[0])),
+        };
+    }
+
     let dir = match default_dir(state_dir) {
         Ok(d) => d,
         Err(c) => return c,
     };
-    let pool = match TokenPool::open(&dir, &PoolBudgetConfig::default()) {
+    let pool = match TokenPool::open(&dir, &PoolBudgetConfig::from_env()) {
         Ok(p) => p,
         Err(e) => return fail(format!("wrap pool error: {e}")),
     };
-    let _permit = match pool.acquire_blocking(Duration::from_secs(120), Duration::from_millis(25)) {
-        Ok(p) => p,
-        Err(e) => return fail(format!("wrap permit timeout: {e}")),
+    let out_spec = parse_wrap_output_spec(&cmd_args[1..]);
+    let mut tel = WrapTelemetry {
+        mode: eff_mode.as_str(),
+        status: "compiled",
+        key: fkey.as_ref().map(|k| k.digest.clone()).unwrap_or_default(),
+        ..WrapTelemetry::default()
     };
-    match Command::new(&cmd_args[0]).args(&cmd_args[1..]).status() {
-        Ok(st) => st
-            .code()
-            .and_then(|c| u8::try_from(c).ok())
-            .map(ExitCode::from)
-            .unwrap_or(ExitCode::FAILURE),
-        Err(e) => fail(format!("failed to spawn '{}': {e}", cmd_args[0])),
+
+    if eff_mode == WrapMode::Shadow {
+        if let (Some(ref cdir), Some(ref k), Some(ref spec)) = (&cas_dir, &fkey, &out_spec) {
+            if let Ok(cas) = CasStore::open(cdir) {
+                tel.cross_volume_fallback = !cas.is_same_volume(&spec.out_dir).unwrap_or(false);
+                tel.cas_hit = cas.bloom_hint(&manifest_key_for(&k.digest));
+            }
+        }
+        tel.status = if tel.cas_hit {
+            "shadow_would_hit"
+        } else {
+            "shadow_miss"
+        };
+        let res = spawn_rustc_code(&cmd_args);
+        if telemetry {
+            tel.emit_stderr();
+        }
+        return match res {
+            Ok(code) => exit_from_code(code),
+            Err(e) => fail(format!("failed to spawn '{}': {e}", cmd_args[0])),
+        };
     }
+
+    // Enforce mode: if CAS and output spec and flight key are available, coordinate via Singleflight + CAS.
+    if let (Some(cdir), Some(k), Some(spec)) = (cas_dir, fkey, out_spec) {
+        let cas = match CasStore::open(&cdir) {
+            Ok(s) => s,
+            Err(e) => return fail(format!("wrap cas open error: {e}")),
+        };
+        let coord = match SingleflightCoordinator::open(&dir, FlightConfig::default()) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("wrap singleflight error: {e}")),
+        };
+        let mut leader_exit_code = 0i32;
+        let outcome = coord.execute(&k, || {
+            if restore_wrap_outputs(&cas, &k.digest, &spec, &mut tel)? {
+                tel.cas_hit = true;
+                tel.status = "cas_hit";
+                return Ok(format!("cas:{}", k.digest));
+            }
+            let before = if spec.explicit_file.is_none() {
+                snapshot_dir_files(&spec.out_dir)
+            } else {
+                BTreeMap::new()
+            };
+            let code = run_wrap_compile_once(&pool, &cmd_args, &mut tel)?;
+            if code != 0 {
+                leader_exit_code = code;
+                return Err(std::io::Error::other(format!("rustc_exit:{code}")));
+            }
+            let _ = store_wrap_outputs(&cas, &k.digest, &spec, &before)?;
+            tel.status = "compiled_and_stored";
+            Ok(format!("cas:{}", k.digest))
+        });
+        let final_code = match outcome {
+            Ok(FlightOutcome::ExecutedByLeader { .. }) => 0,
+            Ok(FlightOutcome::Coalesced { .. }) => {
+                tel.flight_coalesced = true;
+                match restore_wrap_outputs(&cas, &k.digest, &spec, &mut tel) {
+                    Ok(true) => {
+                        tel.cas_hit = true;
+                        tel.status = "coalesced_cas_hit";
+                        0
+                    }
+                    Ok(false) => {
+                        let _ = coord.clear_done(&k);
+                        match run_wrap_compile_once(&pool, &cmd_args, &mut tel) {
+                            Ok(c) => {
+                                tel.status = "coalesced_miss_recompiled";
+                                c
+                            }
+                            Err(e) => return fail(format!("wrap fallback compile failed: {e}")),
+                        }
+                    }
+                    Err(e) => return fail(format!("wrap cas restore error: {e}")),
+                }
+            }
+            Err(_) if leader_exit_code != 0 => {
+                tel.status = "rustc_failed";
+                leader_exit_code
+            }
+            Err(e) => return fail(format!("wrap coordination error: {e}")),
+        };
+        if telemetry {
+            tel.emit_stderr();
+        }
+        return exit_from_code(final_code);
+    }
+
+    let code = match run_wrap_compile_once(&pool, &cmd_args, &mut tel) {
+        Ok(c) => c,
+        Err(e) => return fail(format!("wrap failed for '{}': {e}", cmd_args[0])),
+    };
+    if telemetry {
+        tel.emit_stderr();
+    }
+    exit_from_code(code)
 }
 
 fn cmd_leak_check(args: &[String]) -> ExitCode {

@@ -1,13 +1,57 @@
 //! Short-TTL session `target/` and unreferenced CAS object reaper.
 //!
-//! Spares live PID-locked sessions and objects inside the grace window so
-//! concurrent builds are never raced or deleted.
+//! Spares live PID-locked sessions (verifying OS process start-time markers to
+//! defend against PID reuse and failing closed when identity is unreadable),
+//! keep markers, and objects inside the grace window.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Observed liveness and start-time identity for a lock owner PID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessState {
+    Alive { start_time: Option<String> },
+    Dead,
+    Unknown,
+}
+
+/// Pluggable OS process probe enabling deterministic unit testing of PID-reuse defense.
+pub trait ProcessInspector {
+    fn inspect(&self, pid: u32) -> ProcessState;
+}
+
+/// Default cross-platform process inspector using OS primitives (zero external dependencies).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProcessInspector;
+
+impl ProcessInspector for SystemProcessInspector {
+    fn inspect(&self, pid: u32) -> ProcessState {
+        inspect_system_process(pid)
+    }
+}
+
+/// Returns the current process start-time identity string when readable from the OS.
+pub fn current_process_start_time() -> Option<String> {
+    match inspect_system_process(std::process::id()) {
+        ProcessState::Alive { start_time } => start_time,
+        _ => None,
+    }
+}
+
+/// Writes a PID + start-time `.wtcache.lock` marker inside `session_dir` for safe reaping.
+pub fn write_session_lock(session_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(session_dir)?;
+    let pid = std::process::id();
+    let now = unix_now_secs();
+    let mut body = format!("pid={pid}\ncreated_unix={now}\n");
+    if let Some(start) = current_process_start_time() {
+        body.push_str(&format!("start_time={start}\n"));
+    }
+    fs::write(session_dir.join(".wtcache.lock"), body)
+}
 
 /// Configurable TTL thresholds for safe short-TTL cache reclamation.
 #[derive(Debug, Clone)]
@@ -25,7 +69,7 @@ impl Default for ReapPolicy {
             session_ttl_secs: 1800,
             cas_ttl_secs: 86_400,
             grace_secs: 300,
-            dry_run: false,
+            dry_run: true,
             now_unix: unix_now_secs(),
         }
     }
@@ -40,18 +84,22 @@ pub struct ReapReport {
     pub objects_removed: usize,
     pub bytes_reclaimed: u64,
     pub skipped_active: usize,
+    pub skipped_unverified_locks: usize,
+    pub reclaimed_stale_locks: usize,
 }
 
 impl ReapReport {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"dry_run\":{},\"sessions_removed\":{},\"entries_removed\":{},\"objects_removed\":{},\"bytes_reclaimed\":{},\"skipped_active\":{}}}",
+            "{{\"dry_run\":{},\"sessions_removed\":{},\"entries_removed\":{},\"objects_removed\":{},\"bytes_reclaimed\":{},\"skipped_active\":{},\"skipped_unverified_locks\":{},\"reclaimed_stale_locks\":{}}}",
             self.dry_run,
             self.sessions_removed,
             self.entries_removed,
             self.objects_removed,
             self.bytes_reclaimed,
-            self.skipped_active
+            self.skipped_active,
+            self.skipped_unverified_locks,
+            self.reclaimed_stale_locks
         )
     }
 }
@@ -63,13 +111,23 @@ pub fn reap_cas_and_sessions(
     sessions_root: Option<&Path>,
     policy: &ReapPolicy,
 ) -> io::Result<ReapReport> {
+    reap_cas_and_sessions_with_inspector(cas_root, sessions_root, policy, &SystemProcessInspector)
+}
+
+/// Same as [`reap_cas_and_sessions`], using a caller-supplied [`ProcessInspector`].
+pub fn reap_cas_and_sessions_with_inspector(
+    cas_root: &Path,
+    sessions_root: Option<&Path>,
+    policy: &ReapPolicy,
+    inspector: &dyn ProcessInspector,
+) -> io::Result<ReapReport> {
     let mut report = ReapReport {
         dry_run: policy.dry_run,
         ..ReapReport::default()
     };
 
     if let Some(root) = sessions_root {
-        reap_sessions(root, policy, &mut report)?;
+        reap_sessions(root, policy, inspector, &mut report)?;
     }
     let live_objects = reap_entries(&cas_root.join("entries"), policy, &mut report)?;
     reap_orphan_objects(
@@ -81,7 +139,80 @@ pub fn reap_cas_and_sessions(
     Ok(report)
 }
 
-fn reap_sessions(root: &Path, policy: &ReapPolicy, report: &mut ReapReport) -> io::Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockCheck {
+    NoLock,
+    Active,
+    UnverifiedFailClosed,
+    StaleOwnerDeadOrReused,
+}
+
+fn check_session_lock(lock_file: &Path, inspector: &dyn ProcessInspector) -> LockCheck {
+    if !lock_file.exists() {
+        return LockCheck::NoLock;
+    }
+    let Ok(text) = fs::read_to_string(lock_file) else {
+        return LockCheck::UnverifiedFailClosed;
+    };
+    let Some(pid) = parse_lock_pid(&text) else {
+        return LockCheck::UnverifiedFailClosed;
+    };
+    let Some(recorded_start) = parse_lock_start_time(&text) else {
+        // Without a recorded start-time marker, PID reuse cannot be ruled out: fail closed.
+        return LockCheck::UnverifiedFailClosed;
+    };
+    match inspector.inspect(pid) {
+        ProcessState::Dead => LockCheck::StaleOwnerDeadOrReused,
+        ProcessState::Alive {
+            start_time: Some(live_start),
+        } if live_start != recorded_start => LockCheck::StaleOwnerDeadOrReused,
+        ProcessState::Alive {
+            start_time: Some(_),
+        } => LockCheck::Active,
+        ProcessState::Alive { start_time: None } | ProcessState::Unknown => {
+            LockCheck::UnverifiedFailClosed
+        }
+    }
+}
+
+fn parse_lock_pid(text: &str) -> Option<u32> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("pid=") {
+            return val.trim().parse::<u32>().ok().filter(|&p| p > 0);
+        }
+    }
+    let first = text.trim();
+    if first.chars().all(|c| c.is_ascii_digit()) && !first.is_empty() {
+        return first.parse::<u32>().ok().filter(|&p| p > 0);
+    }
+    None
+}
+
+fn parse_lock_start_time(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(val) = line.trim().strip_prefix("start_time=") {
+            let clean = val.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn has_keep_marker(dir: &Path) -> bool {
+    [".keep", ".wtcache.keep", ".delivered-v1"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+fn reap_sessions(
+    root: &Path,
+    policy: &ReapPolicy,
+    inspector: &dyn ProcessInspector,
+    report: &mut ReapReport,
+) -> io::Result<()> {
     if !root.is_dir() {
         return Ok(());
     }
@@ -90,10 +221,22 @@ fn reap_sessions(root: &Path, policy: &ReapPolicy, report: &mut ReapReport) -> i
         if !path.is_dir() {
             continue;
         }
-        let lock_file = path.join(".wtcache.lock");
-        if lock_file.is_file() {
+        if has_keep_marker(&path) {
             report.skipped_active += 1;
             continue;
+        }
+        let lock_state = check_session_lock(&path.join(".wtcache.lock"), inspector);
+        match lock_state {
+            LockCheck::Active => {
+                report.skipped_active += 1;
+                continue;
+            }
+            LockCheck::UnverifiedFailClosed => {
+                report.skipped_active += 1;
+                report.skipped_unverified_locks += 1;
+                continue;
+            }
+            LockCheck::NoLock | LockCheck::StaleOwnerDeadOrReused => {}
         }
         let age = dir_age_secs(&path, policy.now_unix);
         if age < policy.session_ttl_secs {
@@ -106,6 +249,9 @@ fn reap_sessions(root: &Path, policy: &ReapPolicy, report: &mut ReapReport) -> i
             fs::remove_dir_all(&path)?;
         }
         report.sessions_removed += 1;
+        if lock_state == LockCheck::StaleOwnerDeadOrReused {
+            report.reclaimed_stale_locks += 1;
+        }
         report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(bytes);
     }
     Ok(())
@@ -257,14 +403,138 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn extract_json_string(text: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\":\"");
-    let start = text.find(&needle)? + needle.len();
-    let end = text[start..].find('"')?;
-    Some(text[start..start + end].to_string())
+#[cfg(windows)]
+fn inspect_system_process(pid: u32) -> ProcessState {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+        fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+
+    // SAFETY: valid pointers for the duration of the FFI calls; handle is closed immediately.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(ERROR_INVALID_PARAMETER) => ProcessState::Dead,
+                Some(ERROR_ACCESS_DENIED) => ProcessState::Alive { start_time: None },
+                _ => ProcessState::Unknown,
+            };
+        }
+        let mut exit_code = 0u32;
+        let got_exit = GetExitCodeProcess(handle, &mut exit_code);
+        if got_exit != 0 && exit_code != STILL_ACTIVE {
+            CloseHandle(handle);
+            return ProcessState::Dead;
+        }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let got_times = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if got_times != 0 {
+            let ticks = (u64::from(creation.high) << 32) | u64::from(creation.low);
+            ProcessState::Alive {
+                start_time: Some(ticks.to_string()),
+            }
+        } else {
+            ProcessState::Alive { start_time: None }
+        }
+    }
 }
 
-fn extract_json_u64(text: &str, field: &str) -> Option<u64> {
+#[cfg(unix)]
+fn inspect_system_process(pid: u32) -> ProcessState {
+    let stat_path = format!("/proc/{pid}/stat");
+    if let Ok(text) = fs::read_to_string(&stat_path) {
+        if let Some(rparen) = text.rfind(')') {
+            let fields: Vec<&str> = text[rparen + 1..].split_whitespace().collect();
+            if let Some(state_ch) = fields.first().copied() {
+                if state_ch == "Z" {
+                    return ProcessState::Dead;
+                }
+            }
+            // Field 22 in /proc/<pid>/stat (index 19 after comm + ')') is starttime in clock ticks.
+            let start_time = fields.get(19).map(|s| (*s).to_string());
+            return ProcessState::Alive { start_time };
+        }
+        return ProcessState::Alive { start_time: None };
+    }
+    if Path::new("/proc").is_dir() {
+        return ProcessState::Dead;
+    }
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: signal 0 performs existence/permission check without sending a signal.
+    let rc = unsafe { kill(pid as i32, 0) };
+    if rc == 0 {
+        ProcessState::Alive { start_time: None }
+    } else {
+        match io::Error::last_os_error().raw_os_error() {
+            Some(3) => ProcessState::Dead,                       // ESRCH
+            Some(1) => ProcessState::Alive { start_time: None }, // EPERM
+            _ => ProcessState::Unknown,
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn inspect_system_process(_pid: u32) -> ProcessState {
+    ProcessState::Unknown
+}
+
+pub(crate) fn extract_json_string(text: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\":\"");
+    let start = text.find(&needle)? + needle.len();
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => {
+                i += 1;
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(other as char),
+                }
+            }
+            b'"' => return Some(out),
+            b => out.push(b as char),
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn extract_json_u64(text: &str, field: &str) -> Option<u64> {
     let needle = format!("\"{field}\":");
     let start = text.find(&needle)? + needle.len();
     let digits: String = text[start..]

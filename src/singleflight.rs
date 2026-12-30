@@ -8,8 +8,15 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static FLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_seq() -> u64 {
+    FLIGHT_SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Deterministic fingerprint key built from crate compilation inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -46,6 +53,210 @@ impl FlightKey {
             digest: domain_digest_hex(raw.as_bytes()),
         }
     }
+
+    /// Builds a cross-worktree normalized flight key from raw `rustc` arguments.
+    ///
+    /// Canonicalizes `--remap-path-prefix <FROM>=<TO>` pairs (applying them to path-bearing
+    /// arguments and excluding raw `<FROM>` prefixes and `--out-dir` so equivalent builds
+    /// across separate worktrees produce the exact same key).
+    pub fn from_rustc_args(
+        rustc_args: &[String],
+        pkg_version: &str,
+        rustc_version: &str,
+        profile: &str,
+    ) -> Option<Self> {
+        let remaps = parse_remap_prefixes(rustc_args);
+        let mut crate_name: Option<&str> = None;
+        let mut target_triple = "host";
+        let mut edition = "";
+        let mut crate_types = Vec::new();
+        let mut features = Vec::new();
+        let mut codegen_flags = Vec::new();
+        let mut sources = Vec::new();
+        let mut i = 0;
+        while i < rustc_args.len() {
+            let arg = rustc_args[i].as_str();
+            match arg {
+                "--crate-name" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        crate_name = Some(v.as_str());
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--crate-type" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        crate_types.push(v.clone());
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--edition" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        edition = v.as_str();
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--target" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        target_triple = v.as_str();
+                        i += 2;
+                        continue;
+                    }
+                }
+                "--remap-path-prefix" => {
+                    i += 2;
+                    continue;
+                }
+                "--out-dir" | "-o" | "--error-format" | "--json" | "--color" | "-L"
+                | "--extern" | "--emit" | "--cap-lints" => {
+                    i += 2;
+                    continue;
+                }
+                "--cfg" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        if let Some(feat) = v
+                            .strip_prefix("feature=\"")
+                            .and_then(|s| s.strip_suffix('"'))
+                        {
+                            features.push(feat.to_string());
+                        } else {
+                            features.push(format!("cfg:{v}"));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                "-C" => {
+                    if let Some(v) = rustc_args.get(i + 1) {
+                        if is_cache_relevant_codegen(v) {
+                            codegen_flags.push(apply_remap_prefixes(v, &remaps));
+                        }
+                        i += 2;
+                        continue;
+                    }
+                }
+                s if s.starts_with("--remap-path-prefix=")
+                    || s.starts_with("--out-dir=")
+                    || s.starts_with("--emit=")
+                    || s.starts_with("--error-format=")
+                    || s.starts_with("--json=")
+                    || s.starts_with("--color=") => {}
+                s if s.starts_with("-C") && s.len() > 2 => {
+                    let val = &s[2..];
+                    if is_cache_relevant_codegen(val) {
+                        codegen_flags.push(apply_remap_prefixes(val, &remaps));
+                    }
+                }
+                s if s.ends_with(".rs") && !s.starts_with('-') => {
+                    sources.push(apply_remap_prefixes(s, &remaps));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let name = crate_name?;
+        crate_types.sort();
+        crate_types.dedup();
+        codegen_flags.sort();
+        sources.sort();
+        let mut remap_targets: Vec<String> = remaps.iter().map(|r| r.to.clone()).collect();
+        remap_targets.sort();
+        remap_targets.dedup();
+        let salt = format!(
+            "edition={edition}\0types={}\0cg={}\0remaps={}\0src={}",
+            crate_types.join(","),
+            codegen_flags.join(","),
+            remap_targets.join(","),
+            sources.join(",")
+        );
+        Some(Self::from_components(
+            name,
+            pkg_version,
+            rustc_version,
+            target_triple,
+            profile,
+            &features,
+            &salt,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemapRule {
+    from: String,
+    to: String,
+}
+
+fn is_cache_relevant_codegen(flag: &str) -> bool {
+    let key = flag.split('=').next().unwrap_or(flag);
+    matches!(
+        key,
+        "opt-level"
+            | "debuginfo"
+            | "codegen-units"
+            | "lto"
+            | "panic"
+            | "overflow-checks"
+            | "debug-assertions"
+            | "strip"
+            | "target-cpu"
+            | "target-feature"
+            | "linker-flavor"
+    )
+}
+
+fn normalize_slashes_for_match(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let lower = (bytes[0] as char).to_ascii_lowercase();
+        s.replace_range(0..1, &lower.to_string());
+    }
+    s
+}
+
+/// Parses `--remap-path-prefix <FROM>=<TO>` and `--remap-path-prefix=<FROM>=<TO>` entries.
+fn parse_remap_prefixes(args: &[String]) -> Vec<RemapRule> {
+    let mut rules = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let pair = if args[i] == "--remap-path-prefix" {
+            let p = args.get(i + 1).map(String::as_str);
+            i += 2;
+            p
+        } else {
+            let p = args[i].strip_prefix("--remap-path-prefix=");
+            i += 1;
+            p
+        };
+        if let Some(raw) = pair {
+            if let Some((from, to)) = raw.split_once('=') {
+                let norm_from = normalize_slashes_for_match(from.trim());
+                let norm_to = normalize_slashes_for_match(to.trim());
+                if !norm_from.is_empty() {
+                    rules.push(RemapRule {
+                        from: norm_from,
+                        to: norm_to,
+                    });
+                }
+            }
+        }
+    }
+    // Longest prefix wins to keep nested remaps deterministic.
+    rules.sort_by(|a, b| b.from.len().cmp(&a.from.len()));
+    rules
+}
+
+fn apply_remap_prefixes(input: &str, rules: &[RemapRule]) -> String {
+    let norm = normalize_slashes_for_match(input);
+    for rule in rules {
+        if let Some(rest) = norm.strip_prefix(&rule.from) {
+            return format!("{}{}", rule.to, rest);
+        }
+    }
+    norm
 }
 
 /// Configuration for leader lease expiry and follower polling.
@@ -99,9 +310,10 @@ impl LeaderGuard {
     /// Marks the flight completed successfully and publishes `artifact_ref` to followers.
     pub fn complete_success(mut self, artifact_ref: &str) -> io::Result<()> {
         let tmp = self.done_path.with_extension(format!(
-            "done-tmp-{}-{}",
+            "done-tmp-{}-{}-{}",
             std::process::id(),
-            unix_now_ms()
+            unix_now_ms(),
+            next_seq()
         ));
         let mut f = OpenOptions::new()
             .write(true)
@@ -111,7 +323,12 @@ impl LeaderGuard {
         f.write_all(artifact_ref.as_bytes())?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, &self.done_path)?;
+        if let Err(err) = fs::rename(&tmp, &self.done_path) {
+            let _ = fs::remove_file(&tmp);
+            if !self.done_path.is_file() {
+                return Err(err);
+            }
+        }
         self.release_now();
         Ok(())
     }
@@ -170,38 +387,24 @@ impl SingleflightCoordinator {
             return Ok(FlightRole::Done(artifact));
         }
         let lock_path = self.lock_path(key);
-        let owner_token = format!("{}-{}", std::process::id(), unix_now_ms());
+        let owner_token = format!("{}-{}-{}", std::process::id(), unix_now_ms(), next_seq());
         let now = unix_now_secs();
         let expires = now.saturating_add(self.config.leader_lease_secs);
 
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                let body = format!(
-                    "owner={owner_token}\npid={}\ncreated_unix={now}\nexpires_unix={expires}\n",
-                    std::process::id()
-                );
-                file.write_all(body.as_bytes())?;
-                file.sync_all()?;
-                Ok(FlightRole::Leader(LeaderGuard {
-                    lock_path,
-                    done_path,
-                    owner_token,
-                    released: false,
-                }))
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                if is_lease_expired(&lock_path, now) {
-                    let _ = fs::remove_file(&lock_path);
-                    return self.acquire_after_reclaim(key, &owner_token, now, expires);
-                }
-                Ok(FlightRole::Busy)
-            }
-            Err(err) => Err(err),
+        if let Some(role) = self.try_claim_leader(
+            lock_path.clone(),
+            done_path,
+            owner_token.clone(),
+            now,
+            expires,
+        )? {
+            return Ok(role);
         }
+        if is_lease_expired(&lock_path, now) {
+            let _ = fs::remove_file(&lock_path);
+            return self.acquire_after_reclaim(key, &owner_token, now, expires);
+        }
+        Ok(FlightRole::Busy)
     }
 
     fn acquire_after_reclaim(
@@ -216,6 +419,19 @@ impl SingleflightCoordinator {
         if let Ok(artifact) = fs::read_to_string(&done_path) {
             return Ok(FlightRole::Done(artifact));
         }
+        Ok(self
+            .try_claim_leader(lock_path, done_path, owner_token.to_string(), now, expires)?
+            .unwrap_or(FlightRole::Busy))
+    }
+
+    fn try_claim_leader(
+        &self,
+        lock_path: PathBuf,
+        done_path: PathBuf,
+        owner_token: String,
+        now: u64,
+        expires: u64,
+    ) -> io::Result<Option<FlightRole>> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -228,14 +444,32 @@ impl SingleflightCoordinator {
                 );
                 file.write_all(body.as_bytes())?;
                 file.sync_all()?;
-                Ok(FlightRole::Leader(LeaderGuard {
+                drop(file);
+                // Re-check `.done` after acquiring the lock to close the TOCTOU window
+                // where the previous leader published `.done` and released the lock between
+                // our initial check and `create_new`.
+                if let Ok(artifact) = fs::read_to_string(&done_path) {
+                    let _ = fs::remove_file(&lock_path);
+                    return Ok(Some(FlightRole::Done(artifact)));
+                }
+                Ok(Some(FlightRole::Leader(LeaderGuard {
                     lock_path,
                     done_path,
-                    owner_token: owner_token.to_string(),
+                    owner_token,
                     released: false,
-                }))
+                })))
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(FlightRole::Busy),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                if let Ok(artifact) = fs::read_to_string(&done_path) {
+                    return Ok(Some(FlightRole::Done(artifact)));
+                }
+                if lock_path.exists() || (cfg!(windows) && self.state_dir.join("flights").is_dir())
+                {
+                    return Ok(None);
+                }
+                Err(err)
+            }
             Err(err) => Err(err),
         }
     }
@@ -448,6 +682,66 @@ mod tests {
             FlightOutcome::ExecutedByLeader { ref artifact_ref, .. } if artifact_ref == "recovered"
         ));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn singleflight_prevents_double_run_across_tight_completion_rounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "cwc-sf-toctou-{}-{}-{}",
+            std::process::id(),
+            unix_now_ms(),
+            next_seq()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let coord = Arc::new(
+            SingleflightCoordinator::open(
+                &dir,
+                FlightConfig {
+                    leader_lease_secs: 30,
+                    wait_timeout_ms: 5_000,
+                    poll_interval_ms: 5,
+                },
+            )
+            .unwrap(),
+        );
+        for round in 0..20usize {
+            let key = FlightKey::from_raw_key(&format!("tight-round-{round}"));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let c = Arc::clone(&coord);
+                let k = key.clone();
+                let n = Arc::clone(&calls);
+                handles.push(thread::spawn(move || {
+                    c.execute(&k, || {
+                        n.fetch_add(1, Ordering::SeqCst);
+                        if round % 3 == 0 {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Ok(format!("cas:round-{round}"))
+                    })
+                    .unwrap()
+                }));
+            }
+            let mut leader_runs = 0;
+            let mut coalesced = 0;
+            for h in handles {
+                match h.join().unwrap() {
+                    FlightOutcome::ExecutedByLeader { artifact_ref, .. } => {
+                        assert_eq!(artifact_ref, format!("cas:round-{round}"));
+                        leader_runs += 1;
+                    }
+                    FlightOutcome::Coalesced { artifact_ref, .. } => {
+                        assert_eq!(artifact_ref, format!("cas:round-{round}"));
+                        coalesced += 1;
+                    }
+                }
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "round {round} double-ran");
+            assert_eq!(leader_runs, 1, "round {round} leader count");
+            assert_eq!(coalesced, 7, "round {round} coalesced count");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

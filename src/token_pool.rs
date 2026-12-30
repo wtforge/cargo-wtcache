@@ -37,6 +37,47 @@ impl Default for PoolBudgetConfig {
     }
 }
 
+impl PoolBudgetConfig {
+    /// Builds a pool configuration overlaid with portable environment variables:
+    /// - `CARGO_WTCACHE_MEM_MIB`
+    /// - `CARGO_WTCACHE_PER_RUSTC_MEM_MIB`
+    /// - `CARGO_WTCACHE_MAX_TOKENS`
+    /// - `CARGO_WTCACHE_MIN_TOKENS`
+    /// - `CARGO_WTCACHE_POOL_LEASE_SECS`
+    pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    /// Testable variant of [`PoolBudgetConfig::from_env`] using a caller-supplied lookup.
+    pub fn from_env_with<F>(get: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        if let Some(v) = parse_positive_u64(get("CARGO_WTCACHE_MEM_MIB")) {
+            cfg.total_memory_mib = Some(v);
+        }
+        if let Some(v) = parse_positive_u64(get("CARGO_WTCACHE_PER_RUSTC_MEM_MIB")) {
+            cfg.per_rustc_mem_mib = v;
+        }
+        if let Some(v) = parse_positive_u64(get("CARGO_WTCACHE_MAX_TOKENS")) {
+            cfg.max_tokens = Some(v.max(1) as usize);
+        }
+        if let Some(v) = parse_positive_u64(get("CARGO_WTCACHE_MIN_TOKENS")) {
+            cfg.min_tokens = v.max(1) as usize;
+        }
+        if let Some(v) = parse_positive_u64(get("CARGO_WTCACHE_POOL_LEASE_SECS")) {
+            cfg.lease_secs = v;
+        }
+        cfg
+    }
+}
+
+fn parse_positive_u64(raw: Option<String>) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
 /// Computes the effective dynamic `rustc` token budget from CPU and memory limits.
 pub fn compute_dynamic_budget(cfg: &PoolBudgetConfig) -> usize {
     let cpu_cap = cfg.available_cpus.max(1);
@@ -263,6 +304,293 @@ fn unix_now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// Shared runtime helpers for `cargo-wtcache wrap` (mode parsing, manifest CAS I/O, telemetry).
+pub mod wrap {
+    use std::collections::BTreeMap;
+    use std::env;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::hardlink_cas::{CasPutMeta, CasStore, MaterializeMode};
+    use crate::json_escape;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WrapMode {
+        Off,
+        Shadow,
+        Enforce,
+    }
+
+    impl WrapMode {
+        pub fn parse(raw: &str) -> Option<Self> {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "off" => Some(Self::Off),
+                "shadow" => Some(Self::Shadow),
+                "enforce" => Some(Self::Enforce),
+                _ => None,
+            }
+        }
+
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Off => "off",
+                Self::Shadow => "shadow",
+                Self::Enforce => "enforce",
+            }
+        }
+    }
+
+    pub struct WrapOutputSpec {
+        pub out_dir: PathBuf,
+        pub explicit_file: Option<PathBuf>,
+        pub crate_name: String,
+        pub profile: String,
+        pub target_triple: String,
+    }
+
+    #[derive(Default)]
+    pub struct WrapTelemetry {
+        pub mode: &'static str,
+        pub status: &'static str,
+        pub key: String,
+        pub cas_hit: bool,
+        pub flight_coalesced: bool,
+        pub hardlinks: usize,
+        pub copy_fallbacks: usize,
+        pub cross_volume_fallback: bool,
+        pub pool_wait_ms: u64,
+    }
+
+    impl WrapTelemetry {
+        pub fn emit_stderr(&self) {
+            eprintln!(
+                "WTCACHE_TELEMETRY {{\"mode\":\"{}\",\"status\":\"{}\",\"key\":\"{}\",\"cas_hit\":{},\"flight_coalesced\":{},\"hardlinks\":{},\"copy_fallbacks\":{},\"cross_volume_fallback\":{},\"pool_wait_ms\":{}}}",
+                self.mode,
+                self.status,
+                json_escape(&self.key),
+                self.cas_hit,
+                self.flight_coalesced,
+                self.hardlinks,
+                self.copy_fallbacks,
+                self.cross_volume_fallback,
+                self.pool_wait_ms
+            );
+        }
+    }
+
+    pub fn is_non_cacheable_rustc_query(rustc_args: &[String]) -> bool {
+        rustc_args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-vV" | "-V" | "--version" | "--help" | "--print" | "-"
+            ) || a.starts_with("--print=")
+        })
+    }
+
+    pub fn parse_wrap_output_spec(rustc_args: &[String]) -> Option<WrapOutputSpec> {
+        let (mut crate_name, mut out_dir, mut explicit_file) = (None, None, None);
+        let mut target_triple = "host".to_string();
+        let mut i = 0;
+        while i < rustc_args.len() {
+            match rustc_args[i].as_str() {
+                "--crate-name" if i + 1 < rustc_args.len() => {
+                    crate_name = Some(rustc_args[i + 1].clone());
+                    i += 2;
+                    continue;
+                }
+                "--out-dir" if i + 1 < rustc_args.len() => {
+                    out_dir = Some(PathBuf::from(&rustc_args[i + 1]));
+                    i += 2;
+                    continue;
+                }
+                "-o" if i + 1 < rustc_args.len() => {
+                    explicit_file = Some(PathBuf::from(&rustc_args[i + 1]));
+                    i += 2;
+                    continue;
+                }
+                "--target" if i + 1 < rustc_args.len() => {
+                    target_triple = rustc_args[i + 1].clone();
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--out-dir=") => {
+                    out_dir = Some(PathBuf::from(&s["--out-dir=".len()..]));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let name = crate_name?;
+        let dir = out_dir.or_else(|| {
+            explicit_file
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p
+                    }
+                })
+        })?;
+        let profile = env::var("PROFILE").unwrap_or_else(|_| "agent-test".to_string());
+        Some(WrapOutputSpec {
+            out_dir: dir,
+            explicit_file,
+            crate_name: name,
+            profile,
+            target_triple,
+        })
+    }
+
+    pub fn snapshot_dir_files(dir: &Path) -> BTreeMap<String, (u64, u128)> {
+        let mut out = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Ok(meta) = fs::metadata(&path) {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.insert(name.to_string(), (meta.len(), mtime));
+            }
+        }
+        out
+    }
+
+    pub fn manifest_key_for(flight_digest: &str) -> String {
+        format!("wrap:{flight_digest}:manifest")
+    }
+
+    fn file_key_for(flight_digest: &str, name: &str) -> String {
+        format!("wrap:{flight_digest}:file:{name}")
+    }
+
+    fn parse_manifest(text: &str) -> Vec<String> {
+        text.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains('/') && !l.contains('\\') && !l.contains(".."))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn now_nanos() -> u128 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+
+    pub fn restore_wrap_outputs(
+        cas: &CasStore,
+        flight_digest: &str,
+        spec: &WrapOutputSpec,
+        tel: &mut WrapTelemetry,
+    ) -> io::Result<bool> {
+        let tmp = cas.root().join("tmp").join(format!(
+            "mf-get-{}-{}.tmp",
+            std::process::id(),
+            now_nanos()
+        ));
+        let Some(_) = cas.materialize(&manifest_key_for(flight_digest), &tmp)? else {
+            return Ok(false);
+        };
+        let manifest_text = fs::read_to_string(&tmp).unwrap_or_default();
+        let _ = fs::remove_file(&tmp);
+        let names = parse_manifest(&manifest_text);
+        if names.is_empty() {
+            return Ok(false);
+        }
+        let mut restored_any = false;
+        for name in &names {
+            let dest = if let Some(ref explicit) = spec.explicit_file {
+                if names.len() == 1 {
+                    explicit.clone()
+                } else {
+                    spec.out_dir.join(name)
+                }
+            } else {
+                spec.out_dir.join(name)
+            };
+            let Some(mat) = cas.materialize(&file_key_for(flight_digest, name), &dest)? else {
+                return Ok(false);
+            };
+            restored_any = true;
+            match mat.mode {
+                MaterializeMode::HardLink => tel.hardlinks += 1,
+                MaterializeMode::CopyFallback => {
+                    tel.copy_fallbacks += 1;
+                    tel.cross_volume_fallback = true;
+                }
+            }
+        }
+        Ok(restored_any)
+    }
+
+    pub fn store_wrap_outputs(
+        cas: &CasStore,
+        flight_digest: &str,
+        spec: &WrapOutputSpec,
+        before: &BTreeMap<String, (u64, u128)>,
+    ) -> io::Result<bool> {
+        let meta = CasPutMeta {
+            crate_name: spec.crate_name.clone(),
+            profile: spec.profile.clone(),
+            target_triple: spec.target_triple.clone(),
+        };
+        let mut stored_names = Vec::new();
+        if let Some(ref explicit) = spec.explicit_file {
+            if explicit.is_file() {
+                let name = explicit
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact")
+                    .to_string();
+                cas.put_file(&file_key_for(flight_digest, &name), explicit, &meta)?;
+                stored_names.push(name);
+            }
+        } else {
+            for (name, sig) in snapshot_dir_files(&spec.out_dir) {
+                if before.get(&name) == Some(&sig) {
+                    continue;
+                }
+                let path = spec.out_dir.join(&name);
+                if path.is_file() {
+                    cas.put_file(&file_key_for(flight_digest, &name), &path, &meta)?;
+                    stored_names.push(name);
+                }
+            }
+        }
+        if stored_names.is_empty() {
+            return Ok(false);
+        }
+        stored_names.sort();
+        let tmp = cas.root().join("tmp").join(format!(
+            "mf-put-{}-{}.tmp",
+            std::process::id(),
+            now_nanos()
+        ));
+        fs::write(&tmp, stored_names.join("\n"))?;
+        let put_res = cas.put_file(&manifest_key_for(flight_digest), &tmp, &meta);
+        let _ = fs::remove_file(&tmp);
+        put_res?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

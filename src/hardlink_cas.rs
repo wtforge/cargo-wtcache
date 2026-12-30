@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::json_escape as escape_json;
+use crate::ttl_reaper::{extract_json_string, extract_json_u64};
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SHA256_K: [u32; 64] = [
@@ -499,6 +502,12 @@ impl CasStore {
         })
     }
 
+    /// Returns `true` when `other_path` resides on the same filesystem volume as this CAS root,
+    /// enabling zero-copy hard-link materialization.
+    pub fn is_same_volume(&self, other_path: &Path) -> io::Result<bool> {
+        same_volume(&self.root, other_path)
+    }
+
     fn next_tmp_path(&self, tag: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         self.root
@@ -591,64 +600,124 @@ fn remove_file_even_readonly(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Returns `true` when `a` and `b` (or their nearest existing ancestors) reside on the same volume.
+pub fn same_volume(a: &Path, b: &Path) -> io::Result<bool> {
+    let va = volume_id(a)?;
+    let vb = volume_id(b)?;
+    Ok(va == vb)
+}
+
+fn nearest_existing_path(path: &Path) -> io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    loop {
+        if cur.exists() {
+            return Ok(cur);
+        }
+        if !cur.pop() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no existing ancestor for '{}'", path.display()),
+            ));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn volume_id(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let target = nearest_existing_path(path)?;
+    Ok(fs::metadata(target)?.dev())
+}
+
+#[cfg(windows)]
+fn volume_id(path: &Path) -> io::Result<u64> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInfo {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInfo) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let target = nearest_existing_path(path)?;
+    let wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated for the call duration; handle is closed before returning.
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ_WRITE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let mut info = std::mem::zeroed::<ByHandleFileInfo>();
+        let ok = GetFileInformationByHandle(handle, &mut info);
+        let err = io::Error::last_os_error();
+        CloseHandle(handle);
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(u64::from(info.volume_serial_number))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_id(_path: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "volume identity probe unsupported on this platform",
+    ))
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn escape_json(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn extract_json_string(text: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\":\"");
-    let start = text.find(&needle)? + needle.len();
-    let bytes = text.as_bytes();
-    let mut out = String::new();
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if i + 1 < bytes.len() => {
-                i += 1;
-                match bytes[i] {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    other => out.push(other as char),
-                }
-            }
-            b'"' => return Some(out),
-            b => out.push(b as char),
-        }
-        i += 1;
-    }
-    None
-}
-
-fn extract_json_u64(text: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{field}\":");
-    let start = text.find(&needle)? + needle.len();
-    let digits: String = text[start..]
-        .chars()
-        .skip_while(|c| c.is_ascii_whitespace())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().ok()
 }
 
 #[cfg(test)]
