@@ -502,16 +502,10 @@ pub mod wrap {
         spec: &WrapOutputSpec,
         tel: &mut WrapTelemetry,
     ) -> io::Result<bool> {
-        let tmp = cas.root().join("tmp").join(format!(
-            "mf-get-{}-{}.tmp",
-            std::process::id(),
-            now_nanos()
-        ));
-        let Some(_) = cas.materialize(&manifest_key_for(flight_digest), &tmp)? else {
+        let Some(manifest_bytes) = cas.read_bytes(&manifest_key_for(flight_digest))? else {
             return Ok(false);
         };
-        let manifest_text = fs::read_to_string(&tmp).unwrap_or_default();
-        let _ = fs::remove_file(&tmp);
+        let manifest_text = String::from_utf8_lossy(&manifest_bytes);
         let names = parse_manifest(&manifest_text);
         if names.is_empty() {
             return Ok(false);

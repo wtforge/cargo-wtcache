@@ -13,7 +13,9 @@ use std::process::Command;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cargo_wtcache::hardlink_cas::CasStore;
+use cargo_wtcache::hardlink_cas::{
+    sha256_bytes, CasBackend, CasPutMeta, CasStore, MaterializeMode,
+};
 use cargo_wtcache::singleflight::FlightKey;
 use cargo_wtcache::token_pool::{compute_dynamic_budget, PoolBudgetConfig};
 use cargo_wtcache::ttl_reaper::{
@@ -435,7 +437,14 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         if stderr.contains("\"flight_coalesced\":true") {
             saw_coalesced += 1;
-            assert!(fs::metadata(&artifact).unwrap().permissions().readonly());
+            assert!(
+                stderr.contains("\"cas_hit\":true"),
+                "expected cas_hit for coalesced follower, stderr={stderr}"
+            );
+            assert!(
+                fs::metadata(&artifact).unwrap().permissions().readonly(),
+                "expected readonly materialized artifact for coalesced follower, stderr={stderr}"
+            );
             if stderr.contains("\"hardlinks\":1") {
                 saw_hardlink += 1;
             }
@@ -491,6 +500,119 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
         "stderr={shadow_err}"
     );
     assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+
+    clear_readonly_tree(&base);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sha256_matches_nist_vectors() {
+    assert_eq!(
+        sha256_bytes(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_bytes(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn cas_dedups_and_hardlinks_readonly_across_sessions() {
+    let base = temp_root("cas-dedup");
+    let store = CasStore::open(&base.join("cas")).unwrap();
+    let src = base.join("sample.rlib");
+    let payload = vec![7u8; 4096];
+    fs::write(&src, &payload).unwrap();
+
+    let meta = CasPutMeta {
+        crate_name: "demo".to_string(),
+        profile: "agent-test".to_string(),
+        target_triple: "x86_64-unknown-linux-gnu".to_string(),
+    };
+    let p1 = store.put_file("k1", &src, &meta).unwrap();
+    let p2 = store.put_file("k2", &src, &meta).unwrap();
+    assert!(!p1.deduplicated);
+    assert!(p2.deduplicated);
+    assert_eq!(p1.sha256, p2.sha256);
+
+    let out_a = base.join("session-a").join("sample.rlib");
+    let out_b = base.join("session-b").join("sample.rlib");
+    let m1 = store.materialize("k1", &out_a).unwrap().unwrap();
+    let m2 = store.materialize("k2", &out_b).unwrap().unwrap();
+    assert_eq!(m1.mode, MaterializeMode::HardLink);
+    assert_eq!(m2.mode, MaterializeMode::HardLink);
+    assert!(fs::metadata(&out_a).unwrap().permissions().readonly());
+    assert_eq!(fs::read(&out_b).unwrap(), payload);
+    assert_eq!(
+        store.read_bytes("k1").unwrap().as_deref(),
+        Some(payload.as_slice())
+    );
+    assert_eq!(store.read_bytes("missing").unwrap(), None);
+
+    let st = store.stats().unwrap();
+    assert_eq!(st.object_count, 1);
+    assert_eq!(st.entry_count, 2);
+    assert!(st.dedup_ratio() >= 1.99);
+
+    let batch = store
+        .has_batch(&["k1".to_string(), "missing".to_string()])
+        .unwrap();
+    assert_eq!(batch, vec![true, false]);
+    assert!(store.bloom_hint("k1"));
+    assert!(!store.bloom_hint("missing"));
+    assert_eq!(
+        store.etag_sync("k1", None).unwrap(),
+        Some(p1.sha256.clone())
+    );
+    assert_eq!(store.etag_sync("k1", Some(&p1.sha256)).unwrap(), None);
+
+    clear_readonly_tree(&base);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cas_metadata_survives_concurrent_put_and_materialize_readers() {
+    let base = temp_root("cas-meta-race");
+    let store = CasStore::open(&base.join("cas")).unwrap();
+    let src = base.join("artifact.rlib");
+    let payload = b"atomic-cas-meta-payload-v1".to_vec();
+    fs::write(&src, &payload).unwrap();
+    let meta = CasPutMeta {
+        crate_name: "race_demo".to_string(),
+        profile: "agent-test".to_string(),
+        target_triple: "host".to_string(),
+    };
+    store.put_file("shared-key", &src, &meta).unwrap();
+
+    let mut handles = Vec::new();
+    for tid in 0..6 {
+        let s = store.clone();
+        let src_c = src.clone();
+        let meta_c = meta.clone();
+        let out_dir = base.join(format!("reader-{tid}"));
+        let expected = payload.clone();
+        handles.push(thread::spawn(move || {
+            for round in 0..24 {
+                if tid % 2 == 0 {
+                    s.put_file("shared-key", &src_c, &meta_c).unwrap();
+                }
+                assert!(s.get_metadata("shared-key").unwrap().is_some());
+                assert_eq!(
+                    s.read_bytes("shared-key").unwrap().as_deref(),
+                    Some(expected.as_slice())
+                );
+                let out = out_dir.join(format!("r-{round}.rlib"));
+                let mat = s.materialize("shared-key", &out).unwrap().expect("cas hit");
+                assert_eq!(mat.mode, MaterializeMode::HardLink);
+                assert!(fs::metadata(&out).unwrap().permissions().readonly());
+                assert_eq!(fs::read(&out).unwrap(), expected);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
 
     clear_readonly_tree(&base);
     let _ = fs::remove_dir_all(&base);

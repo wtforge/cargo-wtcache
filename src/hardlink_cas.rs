@@ -3,12 +3,12 @@
 //!
 //! Pure `std`, zero external dependencies, zero hardcoded machine paths.
 
-use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::json_escape as escape_json;
 use crate::ttl_reaper::{extract_json_string, extract_json_u64};
@@ -313,11 +313,7 @@ impl CasStore {
     }
 
     pub fn object_path(&self, sha256: &str) -> PathBuf {
-        let prefix = if sha256.len() >= 2 {
-            &sha256[..2]
-        } else {
-            "00"
-        };
+        let prefix = sha256.get(..2).unwrap_or("00");
         self.root.join("objects").join(prefix).join(sha256)
     }
 
@@ -388,11 +384,34 @@ impl CasStore {
 
     pub fn get_metadata(&self, key: &str) -> io::Result<Option<CasMetadata>> {
         let path = self.entry_path(key);
-        if !path.is_file() {
-            return Ok(None);
+        for attempt in 0..6u8 {
+            match fs::read_to_string(&path) {
+                Ok(text) => {
+                    if let Some(meta) = CasMetadata::from_json(&text) {
+                        return Ok(Some(meta));
+                    }
+                    if attempt == 5 {
+                        return Ok(None);
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) if is_transient_win_io_err(&err) && attempt < 5 => {}
+                Err(err) => return Err(err),
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        let text = fs::read_to_string(path)?;
-        Ok(CasMetadata::from_json(&text))
+        Ok(None)
+    }
+
+    pub fn read_bytes(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        let Some(meta) = self.get_metadata(key)? else {
+            return Ok(None);
+        };
+        match fs::read(self.object_path(&meta.sha256)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn materialize(
@@ -407,10 +426,8 @@ impl CasStore {
         if !obj_path.is_file() {
             return Ok(None);
         }
-        if let Some(parent) = out_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
         }
         if out_path.exists() {
             remove_file_even_readonly(out_path)?;
@@ -434,9 +451,12 @@ impl CasStore {
             }
         };
 
-        meta.last_accessed_unix = unix_now_secs();
-        let entry_tmp = self.next_tmp_path("meta");
-        let _ = write_atomic_file(&entry_tmp, &self.entry_path(key), meta.to_json().as_bytes());
+        let now = unix_now_secs();
+        if now.saturating_sub(meta.last_accessed_unix) >= 60 {
+            meta.last_accessed_unix = now;
+            let entry_tmp = self.next_tmp_path("meta");
+            let _ = write_atomic_file(&entry_tmp, &self.entry_path(key), meta.to_json().as_bytes());
+        }
         let bytes_saved = if mode == MaterializeMode::HardLink {
             meta.size_bytes
         } else {
@@ -455,7 +475,6 @@ impl CasStore {
     pub fn stats(&self) -> io::Result<CasStats> {
         let mut entry_count = 0usize;
         let mut logical_bytes = 0u64;
-        let mut seen_objects = BTreeSet::new();
         let entries_dir = self.root.join("entries");
         if entries_dir.is_dir() {
             for item in fs::read_dir(entries_dir)? {
@@ -467,7 +486,6 @@ impl CasStore {
                     if let Some(meta) = CasMetadata::from_json(&text) {
                         entry_count += 1;
                         logical_bytes = logical_bytes.saturating_add(meta.size_bytes);
-                        seen_objects.insert(meta.sha256);
                     }
                 }
             }
@@ -493,7 +511,6 @@ impl CasStore {
                 }
             }
         }
-        let _ = seen_objects;
         Ok(CasStats {
             object_count,
             entry_count,
@@ -555,6 +572,10 @@ impl CasBackend for CasStore {
     }
 }
 
+fn is_transient_win_io_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(32)
+}
+
 fn write_atomic_file(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
@@ -564,13 +585,35 @@ fn write_atomic_file(tmp: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
-    if dst.exists() {
-        let _ = remove_file_even_readonly(dst);
-    }
-    fs::rename(tmp, dst).map_err(|err| {
+    replace_file_atomic(tmp, dst).map_err(|err| {
         let _ = fs::remove_file(tmp);
         err
     })
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    let src_w = to_wide_nul(tmp);
+    let dst_w = to_wide_nul(dst);
+    for attempt in 0..6u8 {
+        // SAFETY: both slices are NUL-terminated for the duration of the Win32 call.
+        let ok = unsafe { win32::MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0x1) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if is_transient_win_io_err(&err) && attempt < 5 {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        return Err(err);
+    }
+    Err(io::Error::other("atomic replace retries exhausted"))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &Path, dst: &Path) -> io::Result<()> {
+    fs::rename(tmp, dst)
 }
 
 fn set_readonly(path: &Path, readonly: bool) {
@@ -630,33 +673,41 @@ fn volume_id(path: &Path) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-fn volume_id(path: &Path) -> io::Result<u64> {
-    use std::ffi::c_void;
+fn to_wide_nul(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
 
     #[repr(C)]
-    struct FileTime {
-        low: u32,
-        high: u32,
+    pub struct FileTime {
+        pub low: u32,
+        pub high: u32,
     }
 
     #[repr(C)]
-    struct ByHandleFileInfo {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
+    pub struct ByHandleFileInfo {
+        pub file_attributes: u32,
+        pub creation_time: FileTime,
+        pub last_access_time: FileTime,
+        pub last_write_time: FileTime,
+        pub volume_serial_number: u32,
+        pub file_size_high: u32,
+        pub file_size_low: u32,
+        pub number_of_links: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
     }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn CreateFileW(
+        pub fn CreateFileW(
             file_name: *const u16,
             desired_access: u32,
             share_mode: u32,
@@ -665,24 +716,24 @@ fn volume_id(path: &Path) -> io::Result<u64> {
             flags_and_attributes: u32,
             template_file: *mut c_void,
         ) -> *mut c_void;
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInfo) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInfo) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
     }
+}
 
+#[cfg(windows)]
+fn volume_id(path: &Path) -> io::Result<u64> {
     const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const INVALID_HANDLE_VALUE: isize = -1;
 
     let target = nearest_existing_path(path)?;
-    let wide: Vec<u16> = target
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_nul(&target);
     // SAFETY: `wide` is NUL-terminated for the call duration; handle is closed before returning.
     unsafe {
-        let handle = CreateFileW(
+        let handle = win32::CreateFileW(
             wide.as_ptr(),
             0,
             FILE_SHARE_READ_WRITE_DELETE,
@@ -694,10 +745,10 @@ fn volume_id(path: &Path) -> io::Result<u64> {
         if handle.is_null() || handle as isize == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
         }
-        let mut info = std::mem::zeroed::<ByHandleFileInfo>();
-        let ok = GetFileInformationByHandle(handle, &mut info);
+        let mut info = std::mem::zeroed::<win32::ByHandleFileInfo>();
+        let ok = win32::GetFileInformationByHandle(handle, &mut info);
         let err = io::Error::last_os_error();
-        CloseHandle(handle);
+        win32::CloseHandle(handle);
         if ok == 0 {
             return Err(err);
         }
@@ -718,77 +769,4 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_bytes(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_bytes(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
-    fn cas_dedups_and_hardlinks_readonly_across_sessions() {
-        let base = std::env::temp_dir().join(format!(
-            "cwc-cas-test-{}-{}",
-            std::process::id(),
-            unix_now_secs()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let store = CasStore::open(&base.join("cas")).unwrap();
-        let src = base.join("sample.rlib");
-        let payload = vec![7u8; 4096];
-        fs::write(&src, &payload).unwrap();
-
-        let meta = CasPutMeta {
-            crate_name: "demo".to_string(),
-            profile: "agent-test".to_string(),
-            target_triple: "x86_64-unknown-linux-gnu".to_string(),
-        };
-        let p1 = store.put_file("k1", &src, &meta).unwrap();
-        let p2 = store.put_file("k2", &src, &meta).unwrap();
-        assert!(!p1.deduplicated);
-        assert!(p2.deduplicated);
-        assert_eq!(p1.sha256, p2.sha256);
-
-        let out_a = base.join("session-a").join("sample.rlib");
-        let out_b = base.join("session-b").join("sample.rlib");
-        let m1 = store.materialize("k1", &out_a).unwrap().unwrap();
-        let m2 = store.materialize("k2", &out_b).unwrap().unwrap();
-        assert_eq!(m1.mode, MaterializeMode::HardLink);
-        assert_eq!(m2.mode, MaterializeMode::HardLink);
-        assert!(fs::metadata(&out_a).unwrap().permissions().readonly());
-        assert_eq!(fs::read(&out_b).unwrap(), payload);
-
-        let st = store.stats().unwrap();
-        assert_eq!(st.object_count, 1);
-        assert_eq!(st.entry_count, 2);
-        assert!(st.dedup_ratio() >= 1.99);
-
-        let batch = store
-            .has_batch(&["k1".to_string(), "missing".to_string()])
-            .unwrap();
-        assert_eq!(batch, vec![true, false]);
-        assert!(store.bloom_hint("k1"));
-        assert!(!store.bloom_hint("missing"));
-        assert_eq!(
-            store.etag_sync("k1", None).unwrap(),
-            Some(p1.sha256.clone())
-        );
-        assert_eq!(store.etag_sync("k1", Some(&p1.sha256)).unwrap(), None);
-
-        let _ = remove_file_even_readonly(&out_a);
-        let _ = remove_file_even_readonly(&out_b);
-        let _ = remove_file_even_readonly(&p1.object_path);
-        let _ = fs::remove_dir_all(&base);
-    }
 }
