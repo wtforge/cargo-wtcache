@@ -245,7 +245,7 @@ fn parse_remap_prefixes(args: &[String]) -> Vec<RemapRule> {
         }
     }
     // Longest prefix wins to keep nested remaps deterministic.
-    rules.sort_by(|a, b| b.from.len().cmp(&a.from.len()));
+    rules.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
     rules
 }
 
