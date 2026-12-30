@@ -7,7 +7,7 @@ English | [简体中文](./README.zh-CN.md)
 
 > Zero-dependency, multi-session Rust worktree build cache coordinator for parallel AI coding agents and human developers.
 
-- **Repository**: [https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache) *(private incubation pending final Clean-Room review)*
+- **Repository**: [https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache) *(public `v0.1.0` release)*
 - **Origin**: Open-source multi-session Rust build cache coordinator extracted from **Yilong Studio** (by Elon Qian)
 - **License**: `MIT OR Apache-2.0`
 - **MSRV**: Rust `1.75+` (`edition = "2021"`, zero external crate dependencies)

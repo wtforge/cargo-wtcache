@@ -7,7 +7,7 @@
 
 > 零外部依赖的多会话 Rust Worktree 构建缓存协调器，专为并行 AI 编程会话（Claude Code / Codex / Cursor）与多人多工作树协作设计。
 
-- **仓库地址**：[https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache)（*完成 Clean-Room 脱敏审查前保持私有孵化状态*）
+- **仓库地址**：[https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache)（*已公开发布 `v0.1.0`*）
 - **来源**：提炼自 **一龙（Yilong Studio）** 的开源多会话 Rust 构建缓存协调器（by Elon Qian）
 - **开源协议**：`MIT OR Apache-2.0`
 - **最低 Rust 版本**：`1.75+`（`edition = "2021"`，零外部依赖）
