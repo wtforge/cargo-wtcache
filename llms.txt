@@ -3,9 +3,9 @@
 > Zero-dependency, clean-room Rust CLI and library coordinating parallel multi-session builds across git worktrees without `.cargo-lock` stalls or `N×` target directory bloat.
 
 - Toolkit: `wtforge`
-- Repository: https://github.com/wtforge/cargo-wtcache (private incubation pending final Clean-Room review)
+- Repository: https://github.com/wtforge/cargo-wtcache (v0.2.0 isolation hardening; public v0.1.0 baseline)
 - Origin: Open-source multi-session Rust build cache coordinator extracted from Yilong Studio (by Elon Qian)
-- Crate: `cargo-wtcache` `0.1.0`
+- Crate: `cargo-wtcache` `0.2.0`
 - License: `MIT OR Apache-2.0`
 - Edition: `2021`, MSRV: `1.75`, Dependencies: none (pure Rust `std`)
 
@@ -51,4 +51,5 @@
 - Pure Rust `std`: offline, reproducible, zero supply-chain risk, no private registry dependency.
 - Same-volume hard links avoid duplicating bytes across parallel worktrees; cross-volume links fall back cleanly to atomic copy and report `CopyFallback`.
 - `leak-check` detects private IPv4/CGNAT literals, hardcoded Windows user paths, private key headers, and common token prefixes.
-- V1 `wrap` focuses on explicit artifact fingerprinting and transparent passthrough rather than claiming full `sccache` flag parity.
+- v0.2.0 `wrap` hashes every `--extern <name>=<path>` artifact (including proc-macro `.dll`/`.so`/`.dylib` and `.rlib`/`.rmeta`) plus entry `.rs` files into `FlightKey::from_rustc_args`, and fails closed (bypassing CAS/Singleflight while retaining `TokenPool` throttling) with explicit `WTCACHE_TELEMETRY` statuses: `bypass_build_script`, `bypass_out_dir`, and `bypass_unhashable_input`.
+- Transitive `mod`/`include!` file graphs are not walked yet; `OUT_DIR`-dependent crates fail closed by design.

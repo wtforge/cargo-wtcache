@@ -7,7 +7,7 @@
 
 > 零外部依赖的多会话 Rust Worktree 构建缓存协调器，专为并行 AI 编程会话（Claude Code / Codex / Cursor）与多人多工作树协作设计。
 
-- **仓库地址**：[https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache)（*已公开发布 `v0.1.0`*）
+- **仓库地址**：[https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache)（*v0.2.0 隔离硬化；`v0.1.0` 已公开发布*）
 - **来源**：提炼自 **一龙（Yilong Studio）** 的开源多会话 Rust 构建缓存协调器（by Elon Qian）
 - **开源协议**：`MIT OR Apache-2.0`
 - **最低 Rust 版本**：`1.75+`（`edition = "2021"`，零外部依赖）
@@ -61,13 +61,24 @@ cargo-wtcache reap --cas-dir "$CACHE_DIR" --sessions-dir "$SESSIONS_DIR" --dry-r
 cargo-wtcache leak-check --root .
 ```
 
+## v0.2.0 隔离硬化与 Fail-Closed 安全保障
+
+`cargo-wtcache wrap` 内置严格的 Fail-Closed 隔离策略，防止并行工作树相互污染缓存：
+
+1. **`--extern` 与入口 `.rs` 内容 SHA-256 入键（`FlightKey::from_rustc_args`）**：解析全部 `--extern <name>=<path>` 与 `--extern=<name>=<path>` 产物（覆盖 `proc-macro` `.dll`/`.so`/`.dylib` 与 `.rlib`/`.rmeta`）及入口 `.rs` 源码文件，流式计算内容 SHA-256 并排序纳入指纹键；配合 `--remap-path-prefix`，跨工作树输入一致时仍可命中同一缓存键。
+2. **Fail-Closed 安全旁路**：遇到以下场景自动跳过 CAS 与 Singleflight（仍受 `TokenPool` 并发限流保护），并在 `WTCACHE_TELEMETRY` 输出明确状态：
+   - `bypass_build_script`：`--crate-name build_script_build` 或 `build_script_*`
+   - `bypass_out_dir`：`OUT_DIR` 环境变量非空
+   - `bypass_unhashable_input`：缺失路径的裸 `--extern`、`--extern` 或入口 `.rs` 文件缺失/不可读，或无法解析输出目标
+3. **当前边界说明**：暂不遍历传递性 `mod`/`include!` 文件依赖图；依赖 `OUT_DIR` 生成代码的 crate 按设计安全旁路。
+
 ## 常见真实提问（FAQ）
 
 **Q：直接把所有 AI 会话的 `CARGO_TARGET_DIR` 指向同一个目录不行吗？**
 A：不行。Cargo 会在 `target/` 上加独占 `.cargo-lock`，多会话会完全串行阻塞，并发加速归零。
 
 **Q：`cargo-wtcache` 和 `sccache` 有什么区别？**
-A：`sccache` 专注于编译器调用级缓存与远端对象存储；`cargo-wtcache` 专注解决本机多 worktree 并发协作的六大痛点（瘦身 profile、`workspace-hack` 防分裂、同卷只读硬链接零拷贝、短 TTL 回收、Singleflight 防重复编译与动态并发令牌池）。V1 的 `wrap` 子命令诚实限定为全局令牌池门控与透传，不夸大对 `sccache` 全量编译参数的兼容性。
+A：`sccache` 专注于编译器调用级缓存与远端对象存储；`cargo-wtcache` 专注解决本机多 worktree 并发协作的六大痛点（瘦身 profile、`workspace-hack` 防分裂、同卷只读硬链接零拷贝、短 TTL 回收、Singleflight 防重复编译与动态并发令牌池）。v0.2.0 的 `wrap` 基于 `--extern` 与入口 `.rs` SHA-256 指纹协同 Singleflight 与硬链接 CAS，并在 `build.rs`、`OUT_DIR` 或不可哈希输入场景下 Fail-Closed 安全旁路。
 
 **Q：一个会话会不小心改坏另一个会话硬链接过去的产物吗？**
 A：写入 CAS 时先写唯一临时文件再原子 rename，并立即设为只读属性；各会话通过硬链接共享不可变只读对象。

@@ -56,207 +56,34 @@ impl FlightKey {
 
     /// Builds a cross-worktree normalized flight key from raw `rustc` arguments.
     ///
-    /// Canonicalizes `--remap-path-prefix <FROM>=<TO>` pairs (applying them to path-bearing
-    /// arguments and excluding raw `<FROM>` prefixes and `--out-dir` so equivalent builds
-    /// across separate worktrees produce the exact same key).
+    /// Canonicalizes `--remap-path-prefix <FROM>=<TO>` pairs and computes streaming SHA-256
+    /// digests for every `--extern <name>=<path>` artifact (including proc-macro `.dll`/`.so`/
+    /// `.dylib` and `.rlib`/`.rmeta`) as well as every entry `.rs` source file. Returns `None`
+    /// (Fail-Closed) if any required input is missing, unpathed, or unreadable.
     pub fn from_rustc_args(
         rustc_args: &[String],
         pkg_version: &str,
         rustc_version: &str,
         profile: &str,
     ) -> Option<Self> {
-        let remaps = parse_remap_prefixes(rustc_args);
-        let mut crate_name: Option<&str> = None;
-        let mut target_triple = "host";
-        let mut edition = "";
-        let mut crate_types = Vec::new();
-        let mut features = Vec::new();
-        let mut codegen_flags = Vec::new();
-        let mut sources = Vec::new();
-        let mut i = 0;
-        while i < rustc_args.len() {
-            let arg = rustc_args[i].as_str();
-            match arg {
-                "--crate-name" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        crate_name = Some(v.as_str());
-                        i += 2;
-                        continue;
-                    }
-                }
-                "--crate-type" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        crate_types.push(v.clone());
-                        i += 2;
-                        continue;
-                    }
-                }
-                "--edition" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        edition = v.as_str();
-                        i += 2;
-                        continue;
-                    }
-                }
-                "--target" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        target_triple = v.as_str();
-                        i += 2;
-                        continue;
-                    }
-                }
-                "--remap-path-prefix" => {
-                    i += 2;
-                    continue;
-                }
-                "--out-dir" | "-o" | "--error-format" | "--json" | "--color" | "-L"
-                | "--extern" | "--emit" | "--cap-lints" => {
-                    i += 2;
-                    continue;
-                }
-                "--cfg" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        if let Some(feat) = v
-                            .strip_prefix("feature=\"")
-                            .and_then(|s| s.strip_suffix('"'))
-                        {
-                            features.push(feat.to_string());
-                        } else {
-                            features.push(format!("cfg:{v}"));
-                        }
-                        i += 2;
-                        continue;
-                    }
-                }
-                "-C" => {
-                    if let Some(v) = rustc_args.get(i + 1) {
-                        if is_cache_relevant_codegen(v) {
-                            codegen_flags.push(apply_remap_prefixes(v, &remaps));
-                        }
-                        i += 2;
-                        continue;
-                    }
-                }
-                s if s.starts_with("--remap-path-prefix=")
-                    || s.starts_with("--out-dir=")
-                    || s.starts_with("--emit=")
-                    || s.starts_with("--error-format=")
-                    || s.starts_with("--json=")
-                    || s.starts_with("--color=") => {}
-                s if s.starts_with("-C") && s.len() > 2 => {
-                    let val = &s[2..];
-                    if is_cache_relevant_codegen(val) {
-                        codegen_flags.push(apply_remap_prefixes(val, &remaps));
-                    }
-                }
-                s if s.ends_with(".rs") && !s.starts_with('-') => {
-                    sources.push(apply_remap_prefixes(s, &remaps));
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        let name = crate_name?;
-        crate_types.sort();
-        crate_types.dedup();
-        codegen_flags.sort();
-        sources.sort();
-        let mut remap_targets: Vec<String> = remaps.iter().map(|r| r.to.clone()).collect();
-        remap_targets.sort();
-        remap_targets.dedup();
-        let salt = format!(
-            "edition={edition}\0types={}\0cg={}\0remaps={}\0src={}",
-            crate_types.join(","),
-            codegen_flags.join(","),
-            remap_targets.join(","),
-            sources.join(",")
-        );
-        Some(Self::from_components(
-            name,
+        Self::from_rustc_args_checked(rustc_args, pkg_version, rustc_version, profile).ok()
+    }
+
+    /// Checked variant of [`FlightKey::from_rustc_args`] returning a descriptive reason when
+    /// inputs cannot be safely fingerprinted (Fail-Closed).
+    pub fn from_rustc_args_checked(
+        rustc_args: &[String],
+        pkg_version: &str,
+        rustc_version: &str,
+        profile: &str,
+    ) -> Result<Self, String> {
+        crate::rustc_fingerprint::compute_rustc_flight_key(
+            rustc_args,
             pkg_version,
             rustc_version,
-            target_triple,
             profile,
-            &features,
-            &salt,
-        ))
+        )
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RemapRule {
-    from: String,
-    to: String,
-}
-
-fn is_cache_relevant_codegen(flag: &str) -> bool {
-    let key = flag.split('=').next().unwrap_or(flag);
-    matches!(
-        key,
-        "opt-level"
-            | "debuginfo"
-            | "codegen-units"
-            | "lto"
-            | "panic"
-            | "overflow-checks"
-            | "debug-assertions"
-            | "strip"
-            | "target-cpu"
-            | "target-feature"
-            | "linker-flavor"
-    )
-}
-
-fn normalize_slashes_for_match(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
-    let bytes = s.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let lower = (bytes[0] as char).to_ascii_lowercase();
-        s.replace_range(0..1, &lower.to_string());
-    }
-    s
-}
-
-/// Parses `--remap-path-prefix <FROM>=<TO>` and `--remap-path-prefix=<FROM>=<TO>` entries.
-fn parse_remap_prefixes(args: &[String]) -> Vec<RemapRule> {
-    let mut rules = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let pair = if args[i] == "--remap-path-prefix" {
-            let p = args.get(i + 1).map(String::as_str);
-            i += 2;
-            p
-        } else {
-            let p = args[i].strip_prefix("--remap-path-prefix=");
-            i += 1;
-            p
-        };
-        if let Some(raw) = pair {
-            if let Some((from, to)) = raw.split_once('=') {
-                let norm_from = normalize_slashes_for_match(from.trim());
-                let norm_to = normalize_slashes_for_match(to.trim());
-                if !norm_from.is_empty() {
-                    rules.push(RemapRule {
-                        from: norm_from,
-                        to: norm_to,
-                    });
-                }
-            }
-        }
-    }
-    // Longest prefix wins to keep nested remaps deterministic.
-    rules.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
-    rules
-}
-
-fn apply_remap_prefixes(input: &str, rules: &[RemapRule]) -> String {
-    let norm = normalize_slashes_for_match(input);
-    for rule in rules {
-        if let Some(rest) = norm.strip_prefix(&rule.from) {
-            return format!("{}{}", rule.to, rest);
-        }
-    }
-    norm
 }
 
 /// Configuration for leader lease expiry and follower polling.

@@ -272,6 +272,19 @@ fn reaper_enforces_pid_start_time_reuse_guard_and_fail_closed_markers() {
 
 #[test]
 fn flight_key_normalizes_remap_path_prefix_across_worktrees() {
+    let base = temp_root("fk-remap");
+    let src_a = base.join("session-a/src/lib.rs");
+    let src_b = base.join("session-b/src/lib.rs");
+    fs::create_dir_all(src_a.parent().unwrap()).unwrap();
+    fs::create_dir_all(src_b.parent().unwrap()).unwrap();
+    fs::write(&src_a, "pub fn demo() -> u32 { 42 }\n").unwrap();
+    fs::write(&src_b, "pub fn demo() -> u32 { 42 }\n").unwrap();
+
+    let remap_a = format!("{}=/src", base.join("session-a").display());
+    let remap_b = format!(
+        "--remap-path-prefix={}=/src",
+        base.join("session-b").display()
+    );
     let args_a: Vec<String> = [
         "--crate-name",
         "demo",
@@ -282,12 +295,12 @@ fn flight_key_normalizes_remap_path_prefix_across_worktrees() {
         "--cfg",
         "feature=\"serde\"",
         "--remap-path-prefix",
-        "/worktrees/session-a=/src",
+        &remap_a,
         "--out-dir",
         "/tmp/out-a",
         "-C",
         "opt-level=0",
-        "/worktrees/session-a/src/lib.rs",
+        src_a.to_str().unwrap(),
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -301,25 +314,32 @@ fn flight_key_normalizes_remap_path_prefix_across_worktrees() {
         "2021",
         "--cfg",
         "feature=\"serde\"",
-        "--remap-path-prefix=/worktrees/session-b=/src",
+        &remap_b,
         "--out-dir",
         "/tmp/out-b",
         "-C",
         "opt-level=0",
-        "/worktrees/session-b/src/lib.rs",
+        src_b.to_str().unwrap(),
     ]
     .iter()
     .map(|s| (*s).to_string())
     .collect();
-    let ka = FlightKey::from_rustc_args(&args_a, "0.1.0", "1.90.0", "agent-test").unwrap();
-    let kb = FlightKey::from_rustc_args(&args_b, "0.1.0", "1.90.0", "agent-test").unwrap();
+    let ka = FlightKey::from_rustc_args(&args_a, "0.2.0", "1.90.0", "agent-test").unwrap();
+    let kb = FlightKey::from_rustc_args(&args_b, "0.2.0", "1.90.0", "agent-test").unwrap();
     assert_eq!(ka, kb);
 
     let mut args_c = args_b.clone();
     args_c.push("-C".to_string());
     args_c.push("opt-level=2".to_string());
-    let kc = FlightKey::from_rustc_args(&args_c, "0.1.0", "1.90.0", "agent-test").unwrap();
+    let kc = FlightKey::from_rustc_args(&args_c, "0.2.0", "1.90.0", "agent-test").unwrap();
     assert_ne!(ka, kc);
+
+    // Changing entry source bytes must produce a different key even under the same logical path.
+    fs::write(&src_b, "pub fn demo() -> u32 { 43 }\n").unwrap();
+    let kd = FlightKey::from_rustc_args(&args_b, "0.2.0", "1.90.0", "agent-test").unwrap();
+    assert_ne!(ka, kd);
+
+    let _ = fs::remove_dir_all(&base);
 }
 
 fn compile_mock_rustc(dir: &Path) -> PathBuf {
@@ -389,10 +409,12 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
         let cf = count_file.clone();
         let wt = base.join(format!("wt-{idx}"));
         let out_dir = wt.join("deps");
+        let src = wt.join("src/lib.rs");
         fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, "pub fn shared() {}\n").unwrap();
         handles.push(thread::spawn(move || {
             let remap = format!("{}={}", wt.display(), "/canonical");
-            let src = wt.join("src/lib.rs");
             let out = Command::new(&bin)
                 .args([
                     "wrap",
@@ -415,6 +437,7 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
                     out_dir.to_str().unwrap(),
                     src.to_str().unwrap(),
                 ])
+                .env_remove("OUT_DIR")
                 .env("MOCK_RUSTC_COUNT_FILE", &cf)
                 .env("CARGO_WTCACHE_MAX_TOKENS", "1")
                 .env("RUSTC_VERSION", "1.90.0")
@@ -464,7 +487,10 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
 
     // Shadow mode compiles directly without polluting stdout and emits telemetry to stderr.
     let shadow_out = base.join("wt-shadow/deps");
+    let shadow_src = base.join("wt-shadow/src/lib.rs");
     fs::create_dir_all(&shadow_out).unwrap();
+    fs::create_dir_all(shadow_src.parent().unwrap()).unwrap();
+    fs::write(&shadow_src, "pub fn shared() {}\n").unwrap();
     let shadow = Command::new(bin_path())
         .args([
             "wrap",
@@ -485,8 +511,9 @@ fn wrap_coalesces_concurrent_worktrees_via_singleflight_and_hardlink_cas() {
             &format!("{}=/canonical", base.join("wt-shadow").display()),
             "--out-dir",
             shadow_out.to_str().unwrap(),
-            base.join("wt-shadow/src/lib.rs").to_str().unwrap(),
+            shadow_src.to_str().unwrap(),
         ])
+        .env_remove("OUT_DIR")
         .env("MOCK_RUSTC_COUNT_FILE", &count_file)
         .env("RUSTC_VERSION", "1.90.0")
         .env("PROFILE", "agent-test")

@@ -7,7 +7,7 @@ English | [简体中文](./README.zh-CN.md)
 
 > Zero-dependency, multi-session Rust worktree build cache coordinator for parallel AI coding agents and human developers.
 
-- **Repository**: [https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache) *(public `v0.1.0` release)*
+- **Repository**: [https://github.com/wtforge/cargo-wtcache](https://github.com/wtforge/cargo-wtcache) *(v0.2.0 isolation hardening; public `v0.1.0` baseline)*
 - **Origin**: Open-source multi-session Rust build cache coordinator extracted from **Yilong Studio** (by Elon Qian)
 - **License**: `MIT OR Apache-2.0`
 - **MSRV**: Rust `1.75+` (`edition = "2021"`, zero external crate dependencies)
@@ -79,6 +79,17 @@ cargo-wtcache reap --cas-dir "$CACHE_DIR" --sessions-dir "$SESSIONS_DIR" --dry-r
 cargo-wtcache leak-check --root .
 ```
 
+## v0.2.0 Isolation & Fail-Closed Guarantees
+
+`cargo-wtcache wrap` enforces strict fail-closed isolation so concurrent worktrees never poison each other's artifacts:
+
+1. **Streaming SHA-256 input fingerprinting (`FlightKey::from_rustc_args`)**: Parses every `--extern <name>=<path>` and `--extern=<name>=<path>` artifact (including `proc-macro` `.dll`/`.so`/`.dylib` and `.rlib`/`.rmeta`) plus entry `.rs` source files, hashing actual file contents and sorting all normalized digests into the key. Identical content across separate worktrees still shares one key under `--remap-path-prefix`.
+2. **Fail-Closed safe bypass in `wrap`**: Skips CAS and Singleflight (while retaining `TokenPool` concurrency limits) and emits an explicit `WTCACHE_TELEMETRY` status whenever a build cannot be safely isolated:
+   - `bypass_build_script`: `--crate-name build_script_build` or `build_script_*`
+   - `bypass_out_dir`: non-empty `OUT_DIR` environment variable
+   - `bypass_unhashable_input`: bare `--extern` without a path, missing/unreadable `--extern` or entry `.rs` file, or missing output spec
+3. **Current scope boundary**: Transitive `mod`/`include!` file graphs are not walked yet; crates relying on build-script codegen via `OUT_DIR` fail closed by design.
+
 ## Comparison & Benchmark Overview
 
 > Detailed methodology and measured vs analytical disclosures live in [BENCHMARKS.md](./BENCHMARKS.md).
@@ -95,7 +106,7 @@ cargo-wtcache leak-check --root .
 A: Cargo acquires an exclusive `.cargo-lock` inside `target/`, so concurrent sessions block each other instead of compiling in parallel.
 
 **Q: How does `cargo-wtcache` differ from `sccache`?**
-A: `sccache` focuses on compiler-invocation caching and remote object storage. `cargo-wtcache` targets local multi-worktree concurrency hygiene: profile slimming (`agent-test`), `workspace-hack` drift checks, same-volume read-only NTFS/POSIX hard-link materialization, short-TTL session reaping, cross-process Singleflight deduplication, and global dynamic `rustc` token throttling. The V1 `wrap` subcommand intentionally acquires a global token-pool permit and forwards transparently rather than claiming full `sccache` flag parity.
+A: `sccache` focuses on compiler-invocation caching and remote object storage. `cargo-wtcache` targets local multi-worktree concurrency hygiene: profile slimming (`agent-test`), `workspace-hack` drift checks, same-volume read-only NTFS/POSIX hard-link materialization, short-TTL session reaping, cross-process Singleflight deduplication, and global dynamic `rustc` token throttling. As of v0.2.0, `wrap` coordinates Singleflight + hard-link CAS using SHA-256 digests of `--extern` artifacts and entry `.rs` files, and fails closed (`bypass_build_script`, `bypass_out_dir`, `bypass_unhashable_input`) when inputs cannot be safely isolated.
 
 **Q: Can one session accidentally corrupt another session's hard-linked artifact?**
 A: CAS objects are marked read-only upon insertion and written atomically via temp file + rename. Readers link immutable objects rather than mutating them in place.

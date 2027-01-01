@@ -15,8 +15,9 @@ use cargo_wtcache::singleflight::{
     FlightConfig, FlightKey, FlightOutcome, SingleflightCoordinator,
 };
 use cargo_wtcache::token_pool::wrap::{
-    is_non_cacheable_rustc_query, manifest_key_for, parse_wrap_output_spec, restore_wrap_outputs,
-    snapshot_dir_files, store_wrap_outputs, WrapMode, WrapTelemetry,
+    detect_wrap_bypass, is_non_cacheable_rustc_query, manifest_key_for, parse_wrap_output_spec,
+    restore_wrap_outputs, snapshot_dir_files, store_wrap_outputs, WrapBypassReason, WrapMode,
+    WrapTelemetry,
 };
 use cargo_wtcache::token_pool::{PoolBudgetConfig, TokenPool};
 use cargo_wtcache::ttl_reaper::{reap_cas_and_sessions, ReapPolicy};
@@ -485,11 +486,11 @@ fn cmd_pool(args: &[String]) -> ExitCode {
     }
 }
 
-fn extract_wrap_flight_key(rustc_args: &[String]) -> Option<FlightKey> {
+fn extract_wrap_flight_key(rustc_args: &[String]) -> Result<FlightKey, String> {
     let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let rustc_ver = env::var("RUSTC_VERSION").unwrap_or_else(|_| "rustc".to_string());
     let profile = env::var("PROFILE").unwrap_or_else(|_| "agent-test".to_string());
-    FlightKey::from_rustc_args(rustc_args, &pkg_ver, &rustc_ver, &profile)
+    FlightKey::from_rustc_args_checked(rustc_args, &pkg_ver, &rustc_ver, &profile)
 }
 
 fn spawn_rustc_code(cmd_args: &[String]) -> std::io::Result<i32> {
@@ -580,17 +581,25 @@ fn cmd_wrap(args: &[String]) -> ExitCode {
         })
         .unwrap_or(WrapMode::Enforce);
 
-    let fkey = extract_wrap_flight_key(&cmd_args[1..]);
+    let out_dir_env = env::var("OUT_DIR").ok();
+    let env_bypass = detect_wrap_bypass(&cmd_args[1..], out_dir_env.as_deref());
+    let fkey_res = if env_bypass.is_none() || print_key {
+        extract_wrap_flight_key(&cmd_args[1..])
+    } else {
+        Err(env_bypass.map(|r| r.as_str()).unwrap_or("").to_string())
+    };
     if print_key {
-        if let Some(ref k) = fkey {
-            if json {
+        return match fkey_res {
+            Ok(ref k) if json => {
                 println!("{{\"flight_key\":\"{}\"}}", k.digest);
-            } else {
-                println!("flight_key={}", k.digest);
+                ExitCode::SUCCESS
             }
-            return ExitCode::SUCCESS;
-        }
-        return usage_err("wrap --print-key requires --crate-name in rustc args");
+            Ok(ref k) => {
+                println!("flight_key={}", k.digest);
+                ExitCode::SUCCESS
+            }
+            Err(reason) => usage_err(&format!("wrap --print-key failed: {reason}")),
+        };
     }
 
     if eff_mode == WrapMode::Off || is_non_cacheable_rustc_query(&cmd_args[1..]) {
@@ -609,25 +618,43 @@ fn cmd_wrap(args: &[String]) -> ExitCode {
         Err(e) => return fail(format!("wrap pool error: {e}")),
     };
     let out_spec = parse_wrap_output_spec(&cmd_args[1..]);
+    let bypass_reason = env_bypass.or_else(|| {
+        if fkey_res.is_err() || (cas_dir.is_some() && out_spec.is_none()) {
+            Some(WrapBypassReason::UnhashableInput)
+        } else {
+            None
+        }
+    });
     let mut tel = WrapTelemetry {
         mode: eff_mode.as_str(),
-        status: "compiled",
-        key: fkey.as_ref().map(|k| k.digest.clone()).unwrap_or_default(),
+        status: bypass_reason
+            .map(WrapBypassReason::as_str)
+            .unwrap_or("compiled"),
+        key: if bypass_reason.is_none() {
+            fkey_res
+                .as_ref()
+                .map(|k| k.digest.clone())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        },
         ..WrapTelemetry::default()
     };
 
     if eff_mode == WrapMode::Shadow {
-        if let (Some(ref cdir), Some(ref k), Some(ref spec)) = (&cas_dir, &fkey, &out_spec) {
-            if let Ok(cas) = CasStore::open(cdir) {
-                tel.cross_volume_fallback = !cas.is_same_volume(&spec.out_dir).unwrap_or(false);
-                tel.cas_hit = cas.bloom_hint(&manifest_key_for(&k.digest));
+        if bypass_reason.is_none() {
+            if let (Some(ref cdir), Ok(ref k), Some(ref spec)) = (&cas_dir, &fkey_res, &out_spec) {
+                if let Ok(cas) = CasStore::open(cdir) {
+                    tel.cross_volume_fallback = !cas.is_same_volume(&spec.out_dir).unwrap_or(false);
+                    tel.cas_hit = cas.bloom_hint(&manifest_key_for(&k.digest));
+                }
             }
+            tel.status = if tel.cas_hit {
+                "shadow_would_hit"
+            } else {
+                "shadow_miss"
+            };
         }
-        tel.status = if tel.cas_hit {
-            "shadow_would_hit"
-        } else {
-            "shadow_miss"
-        };
         let res = spawn_rustc_code(&cmd_args);
         if telemetry {
             tel.emit_stderr();
@@ -638,8 +665,22 @@ fn cmd_wrap(args: &[String]) -> ExitCode {
         };
     }
 
-    // Enforce mode: if CAS and output spec and flight key are available, coordinate via Singleflight + CAS.
-    if let (Some(cdir), Some(k), Some(spec)) = (cas_dir, fkey, out_spec) {
+    // Enforce mode: fail closed (bypass CAS/Singleflight, keep TokenPool permit) when unsafe or unhashable.
+    if let Some(reason) = bypass_reason {
+        tel.status = reason.as_str();
+        tel.key.clear();
+        let code = match run_wrap_compile_once(&pool, &cmd_args, &mut tel) {
+            Ok(c) => c,
+            Err(e) => return fail(format!("wrap bypass failed for '{}': {e}", cmd_args[0])),
+        };
+        if telemetry {
+            tel.emit_stderr();
+        }
+        return exit_from_code(code);
+    }
+
+    // Enforce mode: coordinate via Singleflight + CAS when CAS, key, and output spec are available.
+    if let (Some(cdir), Ok(k), Some(spec)) = (cas_dir, fkey_res, out_spec) {
         let cas = match CasStore::open(&cdir) {
             Ok(s) => s,
             Err(e) => return fail(format!("wrap cas open error: {e}")),

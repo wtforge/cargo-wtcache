@@ -9,6 +9,7 @@
 
 pub mod hardlink_cas;
 pub mod profile_guard;
+mod rustc_fingerprint;
 pub mod singleflight;
 pub mod token_pool;
 pub mod ttl_reaper;

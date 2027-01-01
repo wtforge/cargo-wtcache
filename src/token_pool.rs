@@ -382,6 +382,58 @@ pub mod wrap {
         }
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum WrapBypassReason {
+        BuildScript,
+        OutDir,
+        UnhashableInput,
+    }
+
+    impl WrapBypassReason {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::BuildScript => "bypass_build_script",
+                Self::OutDir => "bypass_out_dir",
+                Self::UnhashableInput => "bypass_unhashable_input",
+            }
+        }
+    }
+
+    pub fn extract_crate_name(rustc_args: &[String]) -> Option<&str> {
+        let mut crate_name = None;
+        let mut i = 0;
+        while i < rustc_args.len() {
+            match rustc_args[i].as_str() {
+                "--crate-name" if i + 1 < rustc_args.len() => {
+                    crate_name = Some(rustc_args[i + 1].as_str());
+                    i += 2;
+                    continue;
+                }
+                s if s.starts_with("--crate-name=") => {
+                    crate_name = Some(&s["--crate-name=".len()..]);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        crate_name
+    }
+
+    pub fn detect_wrap_bypass(
+        rustc_args: &[String],
+        out_dir_env: Option<&str>,
+    ) -> Option<WrapBypassReason> {
+        if let Some(name) = extract_crate_name(rustc_args) {
+            if name == "build_script_build" || name.starts_with("build_script_") {
+                return Some(WrapBypassReason::BuildScript);
+            }
+        }
+        if out_dir_env.is_some_and(|v| !v.trim().is_empty()) {
+            return Some(WrapBypassReason::OutDir);
+        }
+        None
+    }
+
     pub fn is_non_cacheable_rustc_query(rustc_args: &[String]) -> bool {
         rustc_args.iter().any(|a| {
             matches!(
@@ -416,6 +468,9 @@ pub mod wrap {
                     target_triple = rustc_args[i + 1].clone();
                     i += 2;
                     continue;
+                }
+                s if s.starts_with("--crate-name=") => {
+                    crate_name = Some(s["--crate-name=".len()..].to_string());
                 }
                 s if s.starts_with("--out-dir=") => {
                     out_dir = Some(PathBuf::from(&s["--out-dir=".len()..]));
@@ -670,5 +725,35 @@ mod tests {
         p_expired.heartbeat().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_wrap_bypass_covers_build_script_and_out_dir() {
+        use wrap::{detect_wrap_bypass, WrapBypassReason};
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name", "build_script_build"]), None),
+            Some(WrapBypassReason::BuildScript)
+        );
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name", "build_script_custom"]), None),
+            Some(WrapBypassReason::BuildScript)
+        );
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name=build_script_build"]), None),
+            Some(WrapBypassReason::BuildScript)
+        );
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name", "normal"]), Some("/tmp/out")),
+            Some(WrapBypassReason::OutDir)
+        );
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name", "normal"]), Some("   ")),
+            None
+        );
+        assert_eq!(
+            detect_wrap_bypass(&args(&["--crate-name", "normal"]), None),
+            None
+        );
     }
 }
